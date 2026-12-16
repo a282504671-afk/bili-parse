@@ -547,7 +547,7 @@ async function fetchHtml(url, extraHeaders = {}) {
 }
 
 // ===== 通用媒体探测：读取 MP4 的真实宽高 =====
-// 之前 TikTok 直接把 TikVid 的 "HD" 标成 1080p，抖音直接把 play 重定向结果当原画，
+// 之前 TikTok 直接把第三方站点的 "HD" 标成 1080p，抖音直接把 play 重定向结果当原画，
 // 都没有校验文件本身。这里通过 Range 读取 MP4 的 moov/tkhd，拿到真实分辨率。
 function mediaQualityFromDims(width, height) {
   var w = Number(width) || 0;
@@ -2062,10 +2062,10 @@ function pickBestVideoUrl(candidates) {
 
 
 
-// ===== TikTok 免登录免 Cookie 解析（官方页面/Embed + TikVid 原画 + TikWM 兜底） =====
+// ===== TikTok 免登录免 Cookie 解析（官方页面/Embed + 官方 App Feed） =====
 const TT_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
-const TT_TIKVID_UA = 'Mozilla/5.0 (Linux; Android 14; OnePlus 15R) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
 const TT_APP_UA = 'com.zhiliaoapp.musically/2023501030 (Linux; U; Android 13; en_US; Pixel 7; Build/TD1A.220804.031; Cronet/58.0.2991.0)';
+const TT_FEED_UA = 'com.zhiliaoapp.musically/300904 (Linux; U; Android 9; en_US; SM-ASUS_Z01QD; Build/PI;tt-ok/3.12.13.4-tiktok)';
 
 function ttRandomHex(len) {
   var s = '';
@@ -2081,10 +2081,56 @@ function ttAppDeviceId() {
   TT_APP_DEVICE_ID = s;
   return s;
 }
+// 官方 App Feed 接口：返回的 item 与详情接口结构一致，video.bit_rate 常带 1080P 档。
+// 该接口不依赖签名/登录 Cookie，只需要 App 身份参数；不再调用任何第三方解析网站。
+async function ttFetchAwemeFeed(vid) {
+  if (!vid) return null;
+  var params = {
+    iid: '7318518857994389254',
+    device_id: '7318517321748022790',
+    channel: 'googleplay',
+    app_name: 'musical_ly',
+    version_code: '300904',
+    device_platform: 'android',
+    device_type: 'SM-ASUS_Z01QD',
+    os_version: '9',
+    aweme_id: String(vid)
+  };
+  var qs = Object.keys(params).map(function(k) {
+    return encodeURIComponent(k) + '=' + encodeURIComponent(params[k]);
+  }).join('&');
+  var hosts = ['api16-normal-c-useast1a.tiktokv.com', 'api22-normal-c-alisg.tiktokv.com'];
+  for (var h = 0; h < hosts.length; h++) {
+    try {
+      var res = await fetch('https://' + hosts[h] + '/aweme/v1/feed/?' + qs, {
+        method: 'GET',
+        headers: {
+          'User-Agent': TT_FEED_UA,
+          'Accept-Language': 'zh-CN,zh;q=0.8,en;q=0.2',
+          'Referer': 'https://www.tiktok.com/',
+          'Cookie': 'CykaBlyat=XD',
+          'x-ladon': 'Hello From Evil0ctal!'
+        },
+        signal: AbortSignal.timeout(7000)
+      });
+      if (!res.ok) continue;
+      var text = await res.text();
+      if (!text) continue;
+      var json = null;
+      try { json = JSON.parse(text); } catch (e) { continue; }
+      var list = Array.isArray(json.aweme_list) ? json.aweme_list : [];
+      for (var i = 0; i < list.length; i++) {
+        if (list[i] && String(list[i].aweme_id) === String(vid)) return list[i];
+      }
+    } catch (e) {}
+  }
+  return null;
+}
+
 // TikTok App 详情接口：返回的 video.bit_rate 才是 App 实际下发的多档码率（常含 1080P）。
 // 参数与 yt-dlp 当前 TikTokIE._extract_aweme_app / _build_api_query 保持一致，
 // X-Argus 传空即可；不需要登录 Cookie。
-async function ttFetchAwemeApp(vid) {
+async function ttFetchAwemeAppSigned(vid) {
   if (!vid) return null;
   var now = Date.now();
   var query = {
@@ -2132,6 +2178,15 @@ async function ttFetchAwemeApp(vid) {
   var results = await Promise.all(attempts);
   for (var i = 0; i < results.length; i++) if (results[i]) return results[i];
   return null;
+}
+
+async function ttFetchAwemeApp(vid) {
+  if (!vid) return null;
+  try {
+    var feedItem = await ttFetchAwemeFeed(vid);
+    if (feedItem) return feedItem;
+  } catch (e) {}
+  return ttFetchAwemeAppSigned(vid);
 }
 
 function ttQualityFromText(s) {
@@ -2199,136 +2254,6 @@ function ttWaitFor(promise, ms) {
       if (!done) { done = true; clearTimeout(timer); resolve(null); }
     });
   });
-}
-
-// TikVid 的搜索接口在 Cloudflare 后面对非浏览器请求较敏感：
-// 实测用 Node http2 + 精简请求头可稳定拿到解析结果（多带 Origin/Referer/X-Requested-With 反而会触发 403）
-function ttH2PostForm(host, path, body, timeoutMs) {
-  return new Promise(function(resolve, reject) {
-    var http2 = null;
-    try { if (typeof require === 'function') http2 = require('http2'); } catch(e) {}
-    if (!http2) { reject(new Error('http2 unavailable')); return; }
-    var client = http2.connect('https://' + host);
-    var done = false;
-    var timer = setTimeout(function() { finish(new Error('timeout')); }, timeoutMs || 7000);
-    function finish(err, out) {
-      if (done) return;
-      done = true;
-      clearTimeout(timer);
-      try { client.close(); } catch(e) {}
-      try { client.destroy(); } catch(e) {}
-      if (err) reject(err); else resolve(out);
-    }
-    client.on('error', function(e) { finish(e); });
-    try {
-      var req = client.request({
-        ':method': 'POST',
-        ':path': path,
-        'user-agent': TT_TIKVID_UA,
-        'accept': '*/*',
-        'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
-        'content-length': Buffer.byteLength(body)
-      });
-      var status = 0;
-      var chunks = [];
-      req.on('response', function(h) { status = h[':status'] || 0; });
-      req.on('data', function(c) { chunks.push(c); });
-      req.on('end', function() { finish(null, { status: status, body: Buffer.concat(chunks).toString('utf8') }); });
-      req.on('error', function(e) { finish(e); });
-      req.write(body);
-      req.end();
-    } catch(e) { finish(e); }
-  });
-}
-
-function ttDecodeTikvidToken(href) {
-  href = String(href || '').replace(/&amp;/g, '&');
-  if (!/^https?:\/\//i.test(href)) return '';
-  var candidate = href;
-  try {
-    var u = new URL(href);
-    var tok = u.searchParams.get('token');
-    if (tok && tok.split('.').length === 3) {
-      var b64 = tok.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
-      while (b64.length % 4) b64 += '=';
-      var payload = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
-      if (payload && payload.url) candidate = String(payload.url);
-    }
-  } catch(e) {}
-  candidate = candidate.replace(/&amp;/g, '&').replace(/\\u002F/g, '/').replace(/\\\//g, '/');
-  if (/^https?:\/\//i.test(candidate) && (/\.mp4(\?|$)/i.test(candidate) || candidate.indexOf('/video/tos/') >= 0)) return candidate;
-  return '';
-}
-
-// tikvid.app 对 Vercel 出口未被 Cloudflare 拦截（GET/POST 实测可达）；普通 fetch POST 即可
-async function ttFetchPostForm(host, path, body, timeoutMs) {
-  try {
-    var res = await fetch('https://' + host + path, {
-      method: 'POST',
-      headers: {
-        'User-Agent': TT_TIKVID_UA,
-        'Accept': '*/*',
-        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
-      },
-      body: body,
-      signal: AbortSignal.timeout(timeoutMs || 5000)
-    });
-    return { status: res.status, body: await res.text() };
-  } catch(e) {
-    return { status: 0, body: '', error: e && e.message ? e.message : 'fetch error' };
-  }
-}
-
-async function tikvidResolve(link) {
-  if (!link) return null;
-  var body = 'q=' + encodeURIComponent(link) + '&lang=en';
-  var decodeTvEntities = function (s) {
-    return String(s || '').replace(/&amp;/g, '&').replace(/&#x([0-9a-f]+);/gi, function (_, h) {
-      try { return String.fromCodePoint(parseInt(h, 16)); } catch (e) { return ''; }
-    }).replace(/&#(\d+);/g, function (_, d) {
-      try { return String.fromCodePoint(parseInt(d, 10)); } catch (e) { return ''; }
-    }).replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
-  };
-  function parseResult(r) {
-    if (!r || r.status !== 200 || !r.body) return null;
-    try {
-      var j = JSON.parse(r.body);
-      if (!j || j.status !== 'ok' || !j.data) return null;
-      var html = String(j.data);
-      var hdHref = '';
-      var re = /<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
-      var mm;
-      while ((mm = re.exec(html)) !== null) {
-        var label = mm[2].replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
-        if (/Download\s+MP4\s+HD/i.test(label)) {
-          hdHref = mm[1];
-          break;
-        }
-      }
-      if (!hdHref) return null;
-      var hdUrl = ttDecodeTikvidToken(hdHref);
-      if (!hdUrl) return null;
-      var h3 = html.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
-      var tvTitle = h3 ? decodeTvEntities(h3[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')) : '';
-      var img = html.match(/<div[^>]*class="[^"]*thumbnail[^"]*"[\s\S]*?<img[^>]+src="([^"]+)"/i) || html.match(/<img[^>]+src="([^"]+)"/i);
-      var tvCover = img ? decodeTvEntities(img[1]) : '';
-      return { url: hdUrl, title: tvTitle, cover: tvCover };
-    } catch(e) { return null; }
-  }
-  // 1) 主力：tikvid.app（Vercel 出口可达），先普通 fetch，再 http2 兜底
-  var r1 = await ttFetchPostForm('tikvid.app', '/api/ajaxSearch', body, 5000);
-  var out1 = parseResult(r1);
-  if (out1) return out1;
-  try {
-    var o2 = parseResult(await ttH2PostForm('tikvid.app', '/api/ajaxSearch', body, 4500));
-    if (o2) return o2;
-  } catch(e) {}
-  // 2) 旧域名兜底（Cloudflare 对 Vercel 出口可能 403；本地 http2 可用）
-  try {
-    var o3 = parseResult(await ttH2PostForm('tikvid.io', '/api/ajaxSearch', body, 3500));
-    if (o3) return o3;
-  } catch(e) {}
-  return null;
 }
 
 function tiktokIdFromUrl(u) {
@@ -2546,9 +2471,8 @@ async function parseTiktok(originalUrl) {
   var ttCacheKey = vid ? ('tt:' + vid) : ('tt:url:' + originalUrl);
   var ttCached = _cacheGet(ttCacheKey);
   if (ttCached) return ttCached;
-  // TikVid / 页面 / TikTok App 三路并行。TikVid 的 "HD" 是第三方转码结果，实测常见 720P/480P，
-  // 不能再把它固定标成 1080P；真实档位来自 App 的 bit_rate 或对文件本身做 MP4 探测。
-  var tikvidPromise = vid ? tikvidResolve(originalUrl || realUrl).catch(function () { return null; }) : Promise.resolve(null);
+  // 官方 App Feed 与页面 SSR 并行。TikTok 解析只走官方接口（页面/App Feed/Embed/oEmbed），
+  // 不再请求 TikVid/TikWM 等任何第三方解析站。
   var appPromise = vid ? ttFetchAwemeApp(vid).catch(function () { return null; }) : Promise.resolve(null);
   var pagePromise = fetchHtml(realUrl, { 'User-Agent': TT_WEB_UA, 'Referer': 'https://www.tiktok.com/' }).catch(function () { return ''; });
   // fetchHtml 内部可能因反爬重试最多十几秒，这里限制总等待，避免拖到 Vercel 30 秒上限
@@ -2643,34 +2567,6 @@ async function parseTiktok(originalUrl) {
     return undefined;
   };
   var metaMissing = !title || !authorName || !authorId || !cover;
-  var needTikwmNow = !title || !authorName || !authorId || !cover;
-
-  var runTikwm = function () {
-    return fetch('https://www.tikwm.com/api/?url=' + encodeURIComponent(originalUrl || realUrl) + '&hd=1', {
-      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', 'Accept': 'application/json' },
-      signal: waitSignal(3000),
-    }).then(function (tr) {
-      if (!tr.ok) return null;
-      return tr.json();
-    }).then(function (tj) {
-      if (!tj || tj.code !== 0 || !tj.data) return;
-      var td = tj.data;
-      if (!title && td.title) title = td.title;
-      if (!cover && td.cover) cover = td.cover;
-      if (td.author) {
-        if (!authorName && td.author.nickname) authorName = td.author.nickname;
-        if (!authorId && td.author.unique_id) authorId = td.author.unique_id;
-        if (!authorAvatar && td.author.avatar) authorAvatar = td.author.avatar;
-      }
-      if (Array.isArray(td.images) && td.images.length && !images.length) {
-        for (var ii = 0; ii < td.images.length; ii++) if (td.images[ii]) images.push(td.images[ii]);
-      }
-      // TikWM 的 hdplay 在不同时期/视频上是 1080P 或 720P，不能写死；先记为未知档位，
-      // 真正要选它时再探测文件分辨率。
-      if (td.hdplay) candidates.push({ url: td.hdplay, width: 0, height: 0, quality: 0, bitrate: 0, src: 'tikwm-hd', wm: false });
-      if (td.play) candidates.push({ url: td.play, width: 0, height: 0, quality: 0, bitrate: 0, src: 'tikwm-play', wm: false });
-    }).catch(function () {});
-  };
 
   var extraTasks = [];
   // 1) 官方 embed 页（仅在页面 SSR 信息不全时补抓，避免拖慢 1080P 成功路径）
@@ -2711,43 +2607,11 @@ async function parseTiktok(originalUrl) {
       } catch (e) {}
     })());
   }
-  // 3) TikWM 兜底（页面信息不全时并行；否则仅在 TikVid 失败后补跑）
-  if (needTikwmNow) extraTasks.push(runTikwm());
-
   var bestQualityOf = function (c) {
     if (!c) return 0;
     return c.quality || mediaQualityFromDims(c.width, c.height) || ttQualityGuess(c.height) || 0;
   };
-  var knownCandidates = tiktokMergeCandidates(candidates.slice());
-  var knownBest = tiktokPickBest(knownCandidates);
-  var knownQuality = bestQualityOf(knownBest);
-  var knownHas1080 = knownQuality >= 1080;
-
-  // 已有明确 1080P 时，不再等待 TikVid 的慢请求，也不让第三方低清源覆盖它。
-  // 没有 1080P 时再等 TikVid/TikWM，并对未知档位做一次真实文件分辨率探测。
-  if (knownHas1080) {
-    await Promise.all(extraTasks);
-    if (!title || !cover) {
-      var tvFast = await ttWaitFor(tikvidPromise, 1500);
-      if (tvFast) {
-        if (!title && tvFast.title) title = tvFast.title;
-        if (!cover && tvFast.cover) cover = tvFast.cover;
-      }
-    }
-  } else {
-    var tv = await ttWaitFor(tikvidPromise, 9000);
-    var tvUrl = tv && tv.url ? tv.url : '';
-    if (tv) {
-      if (!title && tv.title) title = tv.title;
-      if (!cover && tv.cover) cover = tv.cover;
-    }
-    if (tvUrl) {
-      // 不假设它是 1080P；等下面探测出真实宽高后再参与排序
-      candidates.push({ url: tvUrl, width: 0, height: 0, quality: 0, bitrate: 0, src: 'tikvid-hd', wm: false });
-    }
-    await Promise.all(extraTasks);
-    if (!tvUrl && !needTikwmNow) await runTikwm();
-  }
+  await Promise.all(extraTasks);
   if (!cover) cover = coverFromEmbed;
   if (!authorName && authorId) authorName = authorId;
   if (images.length) {
@@ -2758,7 +2622,8 @@ async function parseTiktok(originalUrl) {
     });
   }
   candidates = tiktokMergeCandidates(candidates);
-  if (!knownHas1080) {
+  var preBest = tiktokPickBest(candidates);
+  if (bestQualityOf(preBest) < 1080) {
     var unknownCandidates = [];
     for (var ci = 0; ci < candidates.length && unknownCandidates.length < 6; ci++) {
       if (!bestQualityOf(candidates[ci])) unknownCandidates.push(candidates[ci]);
