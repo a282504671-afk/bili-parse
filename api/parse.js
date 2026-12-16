@@ -769,27 +769,56 @@ async function dyGetTtwid() {
   } catch(e) { return null; }
 }
 async function dyFetchAwemeDetail(awemeId) {
-  var referer = "https://www.douyin.com/video/" + awemeId;
-  try { await fetch(referer, { headers: { "User-Agent": UA } }); } catch(e) {}
-  var ttwid = await dyGetTtwid();
-  if (!ttwid) ttwid = "1%7CvDWCB8tYdKPbdOlqwNTkDPhizBaV9i91KjYLKJbqurg%7C1723536402%7C314e63000decb79f46b8ff255560b29f4d8c57352dad465b41977db4830b4c7e";
-  for (var attempt = 0; attempt < 2; attempt++) {
-    var msToken = dyRandomStr(107);
-    var params = new URLSearchParams({ device_platform: "webapp", aid: "6383", channel: "channel_pc_web", aweme_id: awemeId, msToken: msToken });
-    var query = params.toString();
-    var aBogus = dyGenerateABogus(query, UA);
-    try {
-      var res = await fetch("https://www.douyin.com/aweme/v1/web/aweme/detail/?" + query + "&a_bogus=" + encodeURIComponent(aBogus), {
-        headers: { "accept": "application/json", "User-Agent": UA, "referer": referer, "cookie": "ttwid=" + ttwid }
-      });
-      var json = await res.json();
-      if (json.aweme_detail) return { ok: true, detail: json };
-      if (attempt === 1) return { ok: false, reason: (json.status_msg || "API未返回数据") };
-    } catch(e) {
-      if (attempt === 1) return { ok: false, reason: e.message };
+  // ★官方开放平台嵌入播放器同源通道（无需 Cookie / a_bogus / UIFID）：
+  //   抖音只对来源为 open.douyin.com 嵌入播放器的详情请求放行，返回完整 aweme_detail，
+  //   其中 video.bit_rate / video.play_addr 带有可直接下载的 douyinvod CDN 直链。
+  var embedReferer = "https://open.douyin.com/player/video?vid=" + awemeId;
+  var apiUrl = "https://www.douyin.com/aweme/v1/web/aweme/detail/?aweme_id=" + encodeURIComponent(awemeId) + "&aid=6383";
+  async function requestOnce() {
+    var res = await fetch(apiUrl, {
+      method: "GET",
+      headers: {
+        "User-Agent": UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Referer": embedReferer,
+        "Origin": "https://open.douyin.com"
+      }
+    });
+    var text = await res.text();
+    var json = null;
+    try { json = JSON.parse(text); } catch(e) {}
+    if (json && json.aweme_detail) return { ok: true, detail: json };
+    var msg = "";
+    if (json) {
+      msg = json.status_msg || (json.filter_detail && json.filter_detail.filter_reason) || ("API未返回作品数据(status=" + (json.status_code != null ? json.status_code : res.status) + ")");
+    } else {
+      msg = "HTTP " + res.status + (text ? " " + text.replace(/\s+/g, " ").slice(0, 80) : "");
     }
+    return { ok: false, reason: msg };
   }
-  return { ok: false, reason: "请求失败" };
+  try {
+    var first = await requestOnce();
+    if (first.ok) return first;
+    // 重试前先走一次官方嵌入播放器的作品鉴权接口（正式流程会先调用它）
+    try {
+      await fetch("https://open.douyin.com/api/douyin/v1/open/auth/embed_video/", {
+        method: "POST",
+        headers: {
+          "User-Agent": UA,
+          "Content-Type": "application/json",
+          "Accept": "application/json",
+          "Referer": embedReferer,
+          "Origin": "https://open.douyin.com"
+        },
+        body: JSON.stringify({ item_id: awemeId })
+      });
+    } catch(e) {}
+    var second = await requestOnce();
+    return second.ok ? second : (second.reason ? second : first);
+  } catch(e) {
+    return { ok: false, reason: e && e.message ? e.message : "网络请求失败" };
+  }
 }
 async function dyResolveOriginal(vid) {
   var cur = "https://aweme.snssdk.com/aweme/v1/play/?video_id=" + encodeURIComponent(vid) + "&ratio=default&line=0";
@@ -805,9 +834,81 @@ async function dyResolveOriginal(vid) {
   return cur.replace(/^http:\/\//, "https://");
 }
 
+function dyCollectVideoCandidates(video) {
+  var out = [];
+  if (!video) return out;
+  function pushUrl(u, br, size, gear) {
+    if (!u || typeof u !== "string") return;
+    if (u.indexOf("douyinvod.com") < 0) return; // 只要 CDN 直链，过滤掉需要跳转/签名的 play 接口
+    out.push({ url: u.replace(/^http:\/\//, "https://"), br: Number(br) || 0, size: Number(size) || 0, gear: gear || "" });
+  }
+  function pushAddr(addr, br, gear, fallbackSize) {
+    if (!addr) return;
+    var urls = addr.url_list || addr.urlList || [];
+    var size = addr.data_size || addr.dataSize || fallbackSize || 0;
+    var bit = Number(br) || Number(addr.bit_rate) || Number(addr.bitRate) || 0;
+    for (var i = 0; i < urls.length; i++) pushUrl(urls[i], bit, size, gear);
+  }
+  if (Array.isArray(video.bit_rate)) {
+    for (var i = 0; i < video.bit_rate.length; i++) {
+      var b = video.bit_rate[i];
+      pushAddr(b.play_addr, b.bit_rate || b.bitRate || 0, b.gear_name || b.gearName || "bit_rate", b.play_addr && b.play_addr.data_size);
+    }
+  }
+  if (Array.isArray(video.bitRateList)) {
+    for (var j = 0; j < video.bitRateList.length; j++) {
+      var c = video.bitRateList[j];
+      pushAddr(c.play_addr || c.playAddr, c.bitRate || c.bit_rate || 0, c.gear_name || c.gearName || "bitRateList", c.play_addr && c.play_addr.data_size);
+    }
+  }
+  pushAddr(video.play_addr_h264, 0, "play_addr_h264", 0);
+  pushAddr(video.play_addr, 0, "play_addr", 0);
+  pushAddr(video.play_addr_265, 0, "play_addr_265", 0);
+  var seen = {}, uniq = [];
+  for (var k = 0; k < out.length; k++) {
+    if (seen[out[k].url]) continue;
+    seen[out[k].url] = 1;
+    uniq.push(out[k]);
+  }
+  uniq.sort(function(a, b) { return (b.size - a.size) || (b.br - a.br); });
+  return uniq;
+}
+
+async function dyPickBestVideoUrl(video) {
+  var cands = dyCollectVideoCandidates(video);
+  if (!cands.length) {
+    var pa = video && video.play_addr && video.play_addr.url_list;
+    return (pa && pa[0]) ? pa[0].replace(/^http:\/\//, "https://") : "";
+  }
+  function probe(c, withReferer) {
+    var h = { "User-Agent": UA, "Range": "bytes=0-0" };
+    if (withReferer) { h["Referer"] = "https://www.douyin.com/"; h["Origin"] = "https://www.douyin.com"; }
+    return fetch(c.url, { headers: h, redirect: "manual", signal: AbortSignal.timeout(6000) }).then(async function(r) {
+      try { if (r.body && r.body.cancel) await r.body.cancel(); } catch(e) {}
+      var ct = (r.headers.get("content-type") || "").toLowerCase();
+      if (r.status !== 200 && r.status !== 206) return false;
+      return ct.indexOf("video") >= 0 || ct.indexOf("octet-stream") >= 0 || !!r.headers.get("content-range");
+    }).catch(function() { return false; });
+  }
+  // 先选无需 Referer 就能直接下载的节点（部分 v26-web 节点校验 Referer，v11-weba 等节点不校验）
+  var top = cands.slice(0, 8);
+  var plain = await Promise.all(top.map(function(c) { return probe(c, false); }));
+  for (var i = 0; i < top.length; i++) {
+    if (plain[i]) return top[i].url;
+  }
+  // 全部需要 Referer 时再带 Referer 复测，优先返回可用直链
+  var head = top.slice(0, 4);
+  var withRef = await Promise.all(head.map(function(c) { return probe(c, true); }));
+  for (var j = 0; j < head.length; j++) {
+    if (withRef[j]) return head[j].url;
+  }
+  // 兜底返回码率最高的一条，下载端带 Referer 仍可下载
+  return cands[0].url;
+}
+
 async function parseDouyinDirect(originalUrl) {
   var resolved = await dyFollowRedirects(originalUrl);
-  var awemeId = dyGetVideoId(resolved) || extractDouyinItemId(originalUrl);
+  var awemeId = dyGetVideoId(resolved) || dyGetVideoId(originalUrl) || extractDouyinItemId(originalUrl);
   if (!awemeId) return fail("无法提取抖音视频ID");
   var detail = await dyFetchAwemeDetail(awemeId);
   if (!detail.ok) return fail(detail.reason || "抖音API请求失败");
@@ -835,26 +936,17 @@ async function parseDouyinDirect(originalUrl) {
   if (images.length) {
     for (var ii = 0; ii < images.length; ii++) {
       var img = images[ii];
-      if (img.url_list && img.url_list[0]) result.images.push(img.url_list[0]);
-      if (img.video && img.video.play_addr && img.video.play_addr.url_list && img.video.play_addr.url_list[0]) {
-        result.live_photo.push({ image: img.url_list ? img.url_list[0] : "", video: img.video.play_addr.url_list[0] });
+      var imgUrl = (img.url_list && img.url_list[0]) || "";
+      if (imgUrl) result.images.push(imgUrl);
+      if (img.video && img.video.play_addr) {
+        var liveUrl = await dyPickBestVideoUrl(img.video);
+        if (liveUrl) result.live_photo.push({ image: imgUrl, video: liveUrl });
       }
     }
     if (result.live_photo.length) result.type = "live";
-  } else {
-    var bestUrl = "", bestBr = -1;
-    var brList = (d.video && d.video.bitRateList) || [];
-    for (var bi = 0; bi < brList.length; bi++) {
-      var br = brList[bi];
-      var urls = (br.play_addr && br.play_addr.url_list) || [];
-      for (var ui = 0; ui < urls.length; ui++) {
-        if ((br.bitRate || 0) > bestBr) { bestUrl = urls[ui]; bestBr = br.bitRate; }
-      }
-    }
-    if (!bestUrl) bestUrl = (d.video && d.video.play_addr && d.video.play_addr.url_list && d.video.play_addr.url_list[0]) || "";
-    result.url = bestUrl.replace(/playwm/g, "play");
-    var vid = (d.video && d.video.play_addr && d.video.play_addr.uri) || (d.video && d.video.uri);
-    if (vid) result.url = await dyResolveOriginal(vid);
+  } else if (d.video) {
+    // video.bit_rate（带码率/文件体积）+ play_addr 里的 douyinvod 直链，选可下载的最高档
+    result.url = await dyPickBestVideoUrl(d.video);
   }
   return ok('douyin', result);
 }
@@ -869,7 +961,7 @@ async function parseDouyin(originalUrl) {
   // 优先自抓取（免 Cookie、无第三方依赖）
   try {
     var direct = await parseDouyinDirect(originalUrl);
-    if (direct && direct.code === 200 && direct.data && direct.data.url) {
+    if (direct && direct.code === 200 && direct.data && (direct.data.url || (direct.data.images && direct.data.images.length))) {
       // ★标明来源，便于判断走的是哪条路
       direct.msg = '解析成功【自抓取】';
       direct.source = 'self';
@@ -2371,6 +2463,8 @@ const url = new URL(request.url);
       var proxyReqHeaders = { 'User-Agent': proxyUA, 'Referer': 'https://www.tiktok.com/', 'Origin': 'https://www.tiktok.com' };
       if (videoUrl.indexOf('finder.video.qq.com') >= 0 || videoUrl.indexOf('weixin.qq.com') >= 0) {
         proxyReqHeaders = { 'User-Agent': UA_WECHAT, 'Referer': 'https://channels.weixin.qq.com/', 'Origin': 'https://channels.weixin.qq.com' };
+      } else if (videoUrl.indexOf('douyinvod.com') >= 0 || videoUrl.indexOf('douyin.com') >= 0 || videoUrl.indexOf('iesdouyin.com') >= 0) {
+        proxyReqHeaders = { 'User-Agent': UA, 'Referer': 'https://www.douyin.com/', 'Origin': 'https://www.douyin.com' };
       }
       var proxyRes = await fetch(videoUrl, { headers: proxyReqHeaders });
       if (!proxyRes.ok) return new Response(JSON.stringify(fail('代理下载失败: HTTP ' + proxyRes.status)), { status: 502, headers });
