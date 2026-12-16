@@ -1008,6 +1008,27 @@ async function dyResolveOriginal(vid, ratio) {
   return "";
 }
 
+// 原画接口会按线路/带宽随机给出不同 CDN 节点，单次 ratio=default 很可能抽到 540/720，
+// 或抽到 DNS 不可用的 *-cold.douyinvod.com。并发多抽几次 default/1080p，
+// 后面再用真实文件大小和分辨率裁决，避免一次随机结果决定整条输出。
+async function dyResolveOriginalCandidates(vid) {
+  if (!vid) return [];
+  var ratios = ["default", "1080p", "default", "default"];
+  var results = await Promise.all(ratios.map(function(ratio) {
+    return dyResolveOriginal(vid, ratio).then(function(u) {
+      return (u && dyIsDirectVideoUrl(u)) ? { url: u, ratio: ratio } : null;
+    }).catch(function() { return null; });
+  }));
+  var out = [], seen = {};
+  for (var i = 0; i < results.length; i++) {
+    var r = results[i];
+    if (!r || seen[r.url]) continue;
+    seen[r.url] = 1;
+    out.push(r);
+  }
+  return out;
+}
+
 function dyQualityFromGear(gear, addr, video) {
   var g = String(gear || '');
   var m = g.match(/_(\d{3,4})_/);
@@ -1165,47 +1186,53 @@ async function parseDouyinDirect(originalUrl) {
         if (bra && bra.uri) { videoUri = bra.uri; break; }
       }
     }
-    var officialBestUrl = "";
+    var dyOptions = [];
     if (videoUri) {
       try {
-        var orig = await dyResolveOriginal(videoUri);
-        if (orig && /^https?:\/\//i.test(orig) && orig.indexOf("/aweme/v1/play/") < 0) {
-          officialBestUrl = orig;
+        // 并发多抽 default / 1080p，抽到的每条都探测真实分辨率与体积。
+        var officialCands = await dyResolveOriginalCandidates(videoUri);
+        var officialProbed = await Promise.all(officialCands.map(function(o) {
+          return probeVideoDimensions(o.url, { "User-Agent": DY_UA }, 3500).then(function(dims) {
+            var host = "";
+            try { host = new URL(o.url).hostname; } catch (e) {}
+            return {
+              url: o.url,
+              quality: dims && dims.quality ? dims.quality : 0,
+              width: dims && dims.width ? dims.width : 0,
+              height: dims && dims.height ? dims.height : 0,
+              size: dims && dims.size ? dims.size : 0,
+              br: 0,
+              explicit: false,
+              cold: host.indexOf('-cold') >= 0,
+              source: "aweme/play?ratio=" + o.ratio
+            };
+          });
+        }));
+        for (var opi = 0; opi < officialProbed.length; opi++) {
+          if (officialProbed[opi].quality > 0) dyOptions.push(officialProbed[opi]);
         }
-      } catch(e) {}
+        // 全部探测失败时也别丢掉官方地址，留给最后兜底
+        if (!dyOptions.length && officialProbed.length) dyOptions.push(officialProbed[0]);
+      } catch (e) {}
+    }
+    for (var dci = 0; dci < dyCandidates.length; dci++) {
+      var dc = dyCandidates[dci];
+      var dchost = "";
+      try { dchost = new URL(dc.url).hostname; } catch (e) {}
+      dyOptions.push({
+        url: dc.url,
+        quality: dc.quality || 0,
+        width: dc.width || 0,
+        height: dc.height || 0,
+        size: dc.size || 0,
+        br: dc.br || 0,
+        explicit: true,
+        cold: dchost.indexOf('-cold') >= 0,
+        source: "bit_rate:" + (dc.gear || "")
+      });
     }
     var dyChosen = "", dyChosenQuality = 0, dyChosenWidth = 0, dyChosenHeight = 0, dyChosenSource = "";
-    // 原画直链也要验一次真实分辨率。如果它的实际档位反而低于 bit_rate 里明确的 1080P，
-    // 就不能盲目返回它（之前这里直接 return，显式 1080P 候选永远没机会）。
-    if (officialBestUrl) {
-      // 部分 douyinvod 节点带 Referer 会返回 403，探测时不带 Referer
-      var officialDims = await probeVideoDimensions(officialBestUrl, { "User-Agent": DY_UA }, 3500);
-      var officialQuality = officialDims && officialDims.quality ? officialDims.quality : 0;
-      var explicitHd = null;
-      for (var dci = 0; dci < dyCandidates.length; dci++) {
-        if ((dyCandidates[dci].quality || 0) >= 1080) { explicitHd = dyCandidates[dci]; break; }
-      }
-      var useExplicitHd = false;
-      // 官方重定向结果无法验证，或实际档位低于显式 1080P 候选时，改用显式候选
-      if (explicitHd && (!officialQuality || officialQuality < explicitHd.quality)) useExplicitHd = true;
-      if (useExplicitHd) {
-        // 在 1080P 及以上候选里挑一个当前网络能直接下载的节点（先不带 Referer 试）
-        var hdList = dyCandidates.filter(function(c) { return (c.quality || 0) >= explicitHd.quality; });
-        var usableHd = await dyPickUsableCandidate(hdList);
-        var chosenCand = usableHd || explicitHd;
-        dyChosen = chosenCand.url;
-        dyChosenQuality = chosenCand.quality;
-        dyChosenWidth = chosenCand.width;
-        dyChosenHeight = chosenCand.height;
-        dyChosenSource = "bit_rate:" + (chosenCand.gear || "");
-      } else {
-        dyChosen = officialBestUrl;
-        dyChosenQuality = officialQuality;
-        dyChosenWidth = officialDims && officialDims.width ? officialDims.width : 0;
-        dyChosenHeight = officialDims && officialDims.height ? officialDims.height : 0;
-        dyChosenSource = "aweme/play?ratio=default";
-      }
-    } else {
+    if (!dyOptions.length) {
       var pageBestUrl = await dyPickBestVideoUrl(d.video);
       if (pageBestUrl) {
         var matched = null;
@@ -1222,6 +1249,35 @@ async function parseDouyinDirect(originalUrl) {
         dyChosen = ((d.video.play_addr && d.video.play_addr.url_list && d.video.play_addr.url_list[0]) || "");
         dyChosenSource = "play_addr";
       }
+    } else {
+      // 先按真实分辨率取最高档；同档内优先非冷存储节点，再按文件体积/码率取最大。
+      var dyTargetQuality = 0;
+      for (var dqi = 0; dqi < dyOptions.length; dqi++) {
+        if ((dyOptions[dqi].quality || 0) > dyTargetQuality) dyTargetQuality = dyOptions[dqi].quality || 0;
+      }
+      var dyTop = dyOptions.filter(function(o) { return (o.quality || 0) === dyTargetQuality; });
+      dyTop.sort(function(a, b) {
+        if (!!a.cold !== !!b.cold) return a.cold ? 1 : -1;
+        if ((b.size || 0) !== (a.size || 0)) return (b.size || 0) - (a.size || 0);
+        return (b.br || 0) - (a.br || 0);
+      });
+      var dyChosenObj = null;
+      if (dyTop.length && dyTop[0].explicit) {
+        // 码率列表里的直链不一定都能下载，先在当前最高档里找可用节点
+        var explicitTop = dyTop.filter(function(o) { return o.explicit; });
+        dyChosenObj = await dyPickUsableCandidate(explicitTop);
+        if (!dyChosenObj) {
+          var officialTop = dyTop.filter(function(o) { return !o.explicit; });
+          dyChosenObj = officialTop.length ? officialTop[0] : dyTop[0];
+        }
+      } else {
+        dyChosenObj = dyTop.length ? dyTop[0] : dyOptions[0];
+      }
+      dyChosen = dyChosenObj.url;
+      dyChosenQuality = dyChosenObj.quality || 0;
+      dyChosenWidth = dyChosenObj.width || 0;
+      dyChosenHeight = dyChosenObj.height || 0;
+      dyChosenSource = dyChosenObj.source || "";
     }
     result.url = dyChosen;
     if (dyChosenQuality) result.quality = dyChosenQuality + "p";
