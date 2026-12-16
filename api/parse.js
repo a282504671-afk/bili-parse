@@ -497,7 +497,7 @@ function detectPlatform(url) {
 
 async function resolveRedirect(url) {
   try {
-    const res = await fetch(url, { method: 'GET', redirect: 'follow', headers: { 'User-Agent': UA } });
+    const res = await fetch(url, { method: 'GET', redirect: 'follow', headers: { 'User-Agent': UA }, signal: AbortSignal.timeout(5000) });
     return res.url || url;
   } catch (e) { return url; }
 }
@@ -507,6 +507,7 @@ async function fetchHtml(url, extraHeaders = {}) {
   const res1 = await fetch(url, {
     headers: { 'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'zh-CN,zh;q=0.9', ...extraHeaders },
     redirect: 'manual',
+    signal: AbortSignal.timeout(7000),
   });
   var cookies = '';
   if (res1.headers) {
@@ -520,6 +521,7 @@ async function fetchHtml(url, extraHeaders = {}) {
     const res2 = await fetch(url, {
       headers: { 'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'zh-CN,zh;q=0.9', 'Cookie': cookies, ...extraHeaders },
       redirect: 'follow',
+      signal: AbortSignal.timeout(5000),
     });
     if (res2.ok) {
       text = await res2.text();
@@ -532,6 +534,7 @@ async function fetchHtml(url, extraHeaders = {}) {
       const res3 = await fetch(url, {
         headers: { 'User-Agent': UA, 'Accept': 'text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8', 'Accept-Language': 'zh-CN,zh;q=0.9', ...extraHeaders },
         redirect: 'follow',
+        signal: AbortSignal.timeout(5000),
       });
       if (res3.ok) {
         const text3 = await res3.text();
@@ -731,7 +734,7 @@ async function dyFollowRedirects(startUrl) {
   for (var i = 0; i < 8; i++) {
     try { if (new URL(cur).host === "www.douyin.com" || new URL(cur).host === "www.iesdouyin.com") return cur; } catch(e) {}
     try {
-      var res = await fetch(cur, { method: "GET", redirect: "manual", headers: { "User-Agent": DY_UA } });
+      var res = await fetch(cur, { method: "GET", redirect: "manual", headers: { "User-Agent": DY_UA }, signal: AbortSignal.timeout(5000) });
       if (!res || res.status < 300 || res.status >= 400) break;
       var loc = res.headers.get("location");
       if (!loc) break;
@@ -761,7 +764,8 @@ async function dyGetTtwid() {
     var res = await fetch("https://ttwid.bytedance.com/ttwid/union/register/", {
       method: "POST",
       headers: { "content-type": "application/json", "User-Agent": DY_UA },
-      body: JSON.stringify({ region: "cn", aid: 6383, need_t: 1, service: "www.douyin.com", domain: ".douyin.com" })
+      body: JSON.stringify({ region: "cn", aid: 6383, need_t: 1, service: "www.douyin.com", domain: ".douyin.com" }),
+      signal: AbortSignal.timeout(3500)
     });
     var sc = res.headers.get("set-cookie") || "";
     var m = sc.match(/(?:^|,\s*)ttwid=([^;\s]+)/i);
@@ -783,7 +787,8 @@ async function dyFetchAwemeDetail(awemeId) {
         "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
         "Referer": embedReferer,
         "Origin": "https://open.douyin.com"
-      }
+      },
+      signal: AbortSignal.timeout(6000)
     });
     var text = await res.text();
     var json = null;
@@ -811,7 +816,8 @@ async function dyFetchAwemeDetail(awemeId) {
           "Referer": embedReferer,
           "Origin": "https://open.douyin.com"
         },
-        body: JSON.stringify({ item_id: awemeId })
+        body: JSON.stringify({ item_id: awemeId }),
+        signal: AbortSignal.timeout(2500)
       });
     } catch(e) {}
     var second = await requestOnce();
@@ -821,17 +827,29 @@ async function dyFetchAwemeDetail(awemeId) {
   }
 }
 async function dyResolveOriginal(vid) {
-  var cur = "https://aweme.snssdk.com/aweme/v1/play/?video_id=" + encodeURIComponent(vid) + "&ratio=default&line=0";
-  for (var i = 0; i < 3; i++) {
-    try {
-      var res = await fetch(cur, { method: "GET", redirect: "manual", headers: { "User-Agent": DY_UA } });
-      if (!res || res.status < 300 || res.status >= 400) break;
-      var loc = res.headers.get("location");
-      if (!loc) break;
-      cur = loc;
-    } catch(e) { break; }
+  // Vercel(iad1) 出口实测：aweme.snssdk.com 会 502；www.douyin.com / api.amemv.com 等可直接 302 到原画 CDN
+  var hosts = ["https://www.douyin.com", "https://api.amemv.com", "https://aweme-hl.snssdk.com", "https://www.iesdouyin.com"];
+  for (var h = 0; h < hosts.length; h++) {
+    var cur = hosts[h] + "/aweme/v1/play/?video_id=" + encodeURIComponent(vid) + "&ratio=default&line=0";
+    var okCdn = false;
+    for (var i = 0; i < 4; i++) {
+      try {
+        var res = await fetch(cur, { method: "GET", redirect: "manual", headers: { "User-Agent": DY_UA }, signal: AbortSignal.timeout(3500) });
+        if (res && res.status >= 300 && res.status < 400) {
+          var loc = res.headers.get("location");
+          if (!loc) break;
+          cur = new URL(loc, cur).toString();
+          if (cur.indexOf("/aweme/v1/play/") < 0) { okCdn = true; break; }
+          continue;
+        }
+        // 没跳转但已经是 CDN 直链（部分节点直接 200 返回视频流）
+        if (cur.indexOf("/aweme/v1/play/") < 0) okCdn = true;
+        break;
+      } catch(e) { break; }
+    }
+    if (okCdn && /^https?:\/\//i.test(cur)) return cur.replace(/^http:\/\//, "https://");
   }
-  return cur.replace(/^http:\/\//, "https://");
+  return "";
 }
 
 function dyCollectVideoCandidates(video) {
@@ -945,8 +963,6 @@ async function parseDouyinDirect(originalUrl) {
     }
     if (result.live_photo.length) result.type = "live";
   } else if (d.video) {
-    // video.bit_rate（带码率/文件体积）+ play_addr 里的 douyinvod 直链，选可下载的最高档
-    var pageBestUrl = await dyPickBestVideoUrl(d.video);
     // 详情接口的 bit_rate 列表对部分作品只给到 720P；
     // 官方 /aweme/v1/play/?ratio=default 重定向会按最高码率分发（实测可拿到 1080P 原画）
     var videoUri = (d.video.play_addr && d.video.play_addr.uri) || "";
@@ -960,12 +976,18 @@ async function parseDouyinDirect(originalUrl) {
     if (videoUri) {
       try {
         var orig = await dyResolveOriginal(videoUri);
-        if (orig && /^https?:\/\//i.test(orig) && orig.indexOf("aweme.snssdk.com/aweme/v1/play") < 0) {
+        if (orig && /^https?:\/\//i.test(orig) && orig.indexOf("/aweme/v1/play/") < 0) {
           officialBestUrl = orig;
         }
       } catch(e) {}
     }
-    result.url = officialBestUrl || pageBestUrl;
+    // 原画直链成功就不再逐条探测 CDN（之前线上耗时 18s 主要耗在这里）
+    if (officialBestUrl) {
+      result.url = officialBestUrl;
+    } else {
+      var pageBestUrl = await dyPickBestVideoUrl(d.video);
+      result.url = pageBestUrl || ((d.video.play_addr && d.video.play_addr.url_list && d.video.play_addr.url_list[0]) || "");
+    }
   }
   return ok('douyin', result);
 }
@@ -1807,6 +1829,25 @@ function ttDecodeTikvidToken(href) {
   return '';
 }
 
+// tikvid.app 对 Vercel 出口未被 Cloudflare 拦截（GET/POST 实测可达）；普通 fetch POST 即可
+async function ttFetchPostForm(host, path, body, timeoutMs) {
+  try {
+    var res = await fetch('https://' + host + path, {
+      method: 'POST',
+      headers: {
+        'User-Agent': TT_TIKVID_UA,
+        'Accept': '*/*',
+        'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8'
+      },
+      body: body,
+      signal: AbortSignal.timeout(timeoutMs || 5000)
+    });
+    return { status: res.status, body: await res.text() };
+  } catch(e) {
+    return { status: 0, body: '', error: e && e.message ? e.message : 'fetch error' };
+  }
+}
+
 async function tikvidResolve(link) {
   if (!link) return null;
   var body = 'q=' + encodeURIComponent(link) + '&lang=en';
@@ -1817,44 +1858,45 @@ async function tikvidResolve(link) {
       try { return String.fromCodePoint(parseInt(d, 10)); } catch (e) { return ''; }
     }).replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
   };
-  for (var attempt = 0; attempt < 2; attempt++) {
+  function parseResult(r) {
+    if (!r || r.status !== 200 || !r.body) return null;
     try {
-      var r = await ttH2PostForm('tikvid.io', '/api/ajaxSearch', body, 4500);
-      if (r && r.status === 200 && r.body) {
-        var j = JSON.parse(r.body);
-        if (!j || j.status !== 'ok' || !j.data) return null;
-        var html = String(j.data);
-        var hdHref = '';
-        var re = /<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
-        var mm;
-        while ((mm = re.exec(html)) !== null) {
-          var label = mm[2].replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
-          if (/Download\s+MP4\s+HD/i.test(label)) {
-            hdHref = mm[1];
-            break;
-          }
+      var j = JSON.parse(r.body);
+      if (!j || j.status !== 'ok' || !j.data) return null;
+      var html = String(j.data);
+      var hdHref = '';
+      var re = /<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
+      var mm;
+      while ((mm = re.exec(html)) !== null) {
+        var label = mm[2].replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
+        if (/Download\s+MP4\s+HD/i.test(label)) {
+          hdHref = mm[1];
+          break;
         }
-        if (hdHref) {
-          var hdUrl = ttDecodeTikvidToken(hdHref);
-          if (hdUrl) {
-            var h3 = html.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
-            var tvTitle = h3 ? decodeTvEntities(h3[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')) : '';
-            var img = html.match(/<div[^>]*class="[^"]*thumbnail[^"]*"[\s\S]*?<img[^>]+src="([^"]+)"/i) || html.match(/<img[^>]+src="([^"]+)"/i);
-            var tvCover = img ? decodeTvEntities(img[1]) : '';
-            return { url: hdUrl, title: tvTitle, cover: tvCover };
-          }
-        }
-        return null;
       }
-      if (r && (r.status === 429 || r.status === 403)) {
-        await new Promise(function(res) { setTimeout(res, 500); });
-        continue;
-      }
-      return null;
-    } catch(e) {
-      await new Promise(function(res) { setTimeout(res, 250); });
-    }
+      if (!hdHref) return null;
+      var hdUrl = ttDecodeTikvidToken(hdHref);
+      if (!hdUrl) return null;
+      var h3 = html.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
+      var tvTitle = h3 ? decodeTvEntities(h3[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')) : '';
+      var img = html.match(/<div[^>]*class="[^"]*thumbnail[^"]*"[\s\S]*?<img[^>]+src="([^"]+)"/i) || html.match(/<img[^>]+src="([^"]+)"/i);
+      var tvCover = img ? decodeTvEntities(img[1]) : '';
+      return { url: hdUrl, title: tvTitle, cover: tvCover };
+    } catch(e) { return null; }
   }
+  // 1) 主力：tikvid.app（Vercel 出口可达），先普通 fetch，再 http2 兜底
+  var r1 = await ttFetchPostForm('tikvid.app', '/api/ajaxSearch', body, 5000);
+  var out1 = parseResult(r1);
+  if (out1) return out1;
+  try {
+    var o2 = parseResult(await ttH2PostForm('tikvid.app', '/api/ajaxSearch', body, 4500));
+    if (o2) return o2;
+  } catch(e) {}
+  // 2) 旧域名兜底（Cloudflare 对 Vercel 出口可能 403；本地 http2 可用）
+  try {
+    var o3 = parseResult(await ttH2PostForm('tikvid.io', '/api/ajaxSearch', body, 3500));
+    if (o3) return o3;
+  } catch(e) {}
   return null;
 }
 
@@ -1991,7 +2033,7 @@ async function parseTiktok(originalUrl) {
   if (/vt\.tiktok\.com|vm\.tiktok\.com/i.test(realUrl) || /tiktok\.com\/t\//i.test(realUrl)) {
     try {
       // 只取 301/302 的 Location，不下载整页 HTML，节省 2-3 秒
-      var rr = await fetch(realUrl, { method: 'GET', redirect: 'manual', headers: { 'User-Agent': TT_WEB_UA, 'Accept': 'text/html,application/xhtml+xml' } });
+      var rr = await fetch(realUrl, { method: 'GET', redirect: 'manual', headers: { 'User-Agent': TT_WEB_UA, 'Accept': 'text/html,application/xhtml+xml' }, signal: AbortSignal.timeout(3500) });
       var loc = rr && rr.headers && rr.headers.get ? (rr.headers.get('location') || '') : '';
       if (loc) {
         try { realUrl = new URL(loc, realUrl).toString(); } catch (e1) { realUrl = loc; }
@@ -2146,8 +2188,7 @@ async function parseTiktok(originalUrl) {
     if (!cover && tv.cover) cover = tv.cover;
   }
   if (tvUrl) {
-    var tvHeight = (item && item.video && Number(item.video.height)) || 1080;
-    candidates.push({ url: tvUrl, height: tvHeight, bitrate: 0, src: 'tikvid-original', wm: false });
+    candidates.push({ url: tvUrl, height: 1080, bitrate: 0, src: 'tikvid-original', wm: false });
   }
   await Promise.all(extraTasks);
   if (!tvUrl && !needTikwmNow) await runTikwm();
