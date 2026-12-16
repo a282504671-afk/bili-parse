@@ -438,86 +438,6 @@ globalThis.sign = sign;
 })();
 const UA = 'Mozilla/5.0 (Linux; Android 12; Pixel 6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36';
 const DY_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36';
-const BUGPK2_API = 'https://api-new.ifphp.com/api/svparse';
-const BUGPK2_KEY = 'bp_live_5c44b116706699e861c2f0c4a7dc386ccebd9ad568a6985b48896c360da3fef9';
-// BUGPK2.0 统一请求：老 api.bugpk.com 不稳定，全部改走新平台（需 X-API-Key）
-async function _bugpk2Fetch(targetUrl, timeoutMs) {
-  var bpUrl = BUGPK2_API + '?url=' + encodeURIComponent(targetUrl);
-  var bpHeaders = { 'User-Agent': UA, 'Accept': 'application/json', 'X-API-Key': BUGPK2_KEY };
-  var bpTimeout = timeoutMs || 15000;
-  // BUGPK2.0 接口偶发 502，自动重试最多3次（只重试新接口，不调用老接口）
-  for (var bpRetry = 0; bpRetry < 2; bpRetry++) {
-    try {
-      var bpRes = await fetch(bpUrl, { headers: bpHeaders, signal: AbortSignal.timeout(bpTimeout) });
-      if (bpRes.ok) return bpRes;
-      // 502/503/504 等服务端错误，等待后重试
-      if (bpRes.status === 502 || bpRes.status === 503 || bpRes.status === 504) {
-        await new Promise(function(r) { setTimeout(r, 1000); });
-        continue;
-      }
-      return bpRes; // 其他错误直接返回
-    } catch (e) {
-      if (bpRetry < 2) { await new Promise(function(r) { setTimeout(r, 1000); }); continue; }
-      throw e;
-    }
-  }
-  return fetch(bpUrl, { headers: bpHeaders, signal: AbortSignal.timeout(bpTimeout) });
-}
-
-// ===== 统一兜底：BugPK2.0(ifphp) → 520api(ccwu) =====
-async function _universalFallback(originalUrl, platform) {
-  // 1. BugPK2.0 新接口
-  try {
-    var res = await _bugpk2Fetch(originalUrl, 10000);
-    if (res.ok) {
-      var json = await res.json();
-      if (json.code === 200 && json.data && json.data.url) {
-        var d = json.data;
-        return {
-          type: d.type || 'video',
-          title: d.title || d.desc || '',
-          desc: d.desc || d.title || '',
-          author: { name: (d.author && d.author.name) || '', id: (d.author && String(d.author.id)) || '', avatar: (d.author && d.author.avatar) || '' },
-          cover: d.cover || '',
-          url: d.url || '',
-          images: d.images || [],
-          live_photo: d.live_photo || [],
-          duration: d.duration || 0,
-          _fallback: 'bugpk2'
-        };
-      }
-    }
-  } catch(e) { console.error('兜底BugPK2失败:', e); }
-
-  // 2. 520api 接口
-  try {
-    var res2 = await fetch('https://520api.ccwu.cc/?url=' + encodeURIComponent(originalUrl), {
-      headers: { 'User-Agent': UA, 'Accept': 'application/json' },
-      signal: AbortSignal.timeout(10000)
-    });
-    if (res2.ok) {
-      var json2 = await res2.json();
-      if (json2.code === 200 && json2.data && json2.data.url) {
-        var d2 = json2.data;
-        return {
-          type: d2.type || 'video',
-          title: d2.title || d2.desc || '',
-          desc: d2.desc || d2.title || '',
-          author: { name: (d2.author && d2.author.name) || '', id: (d2.author && String(d2.author.id)) || '', avatar: (d2.author && d2.author.avatar) || '' },
-          cover: d2.cover || '',
-          url: d2.url || '',
-          images: d2.images || [],
-          live_photo: d2.live_photo || [],
-          duration: d2.duration || 0,
-          _fallback: '520api'
-        };
-      }
-    }
-  } catch(e) { console.error('兜底520api失败:', e); }
-
-  return null;
-}
-
 const UA_WECHAT = 'Mozilla/5.0 (Linux; Android 12; Pixel 6 Build/SQ3A.220705.003.A1) AppleWebKit/537.36 (KHTML, like Gecko) Version/4.0 Chrome/107.0.5304.141 Mobile Safari/537.36 XWEB/5060 MMWEBSDK/20221206 MMWEBID/8060 MicroMessenger/8.0.32.2380(0x28002034) WeChat/arm64 Weixin NetType/WIFI Language/zh_CN ABI/arm64';
 
 // ===== parse cache (by itemId, TTL 30min) =====
@@ -534,83 +454,6 @@ function _cacheSet(key, val) {
   _parseCache.set(key, { t: Date.now(), v: val });
 }
 
-function _extractImageList(images) {
-  if (!Array.isArray(images)) return [];
-  return images.map(function(x) {
-    if (typeof x === 'string') return x;
-    if (x && Array.isArray(x.url_list) && x.url_list.length) return x.url_list[0];
-    if (x && typeof x.url === 'string') return x.url;
-    return '';
-  }).filter(function(u) { return typeof u === 'string' && u.indexOf('http') === 0; });
-}
-
-// ===== build douyin ok() from BugPK data (author id: unique_id/short_id first) =====
-function _buildDouyinOk(data, url, isImageType, videoList) {
-  var ext = data.extra || {};
-  var ae = ext.author_extra || {};
-  var authorId = String(ae.unique_id || ae.short_id || (data.author && data.author.id) || '');
-  var result = {
-    type: isImageType ? 'image' : 'video',
-    title: data.title || data.desc || '',
-    desc: data.desc || data.title || '',
-    author: { name: (data.author && data.author.name) || '', id: authorId, avatar: (data.author && data.author.avatar) || '' },
-    cover: data.cover || '',
-    url: isImageType ? '' : url,
-    images: _extractImageList(data.images),
-  };
-  if (videoList && videoList.length) result.videoList = videoList;
-  return ok('douyin', result);
-}
-
-// ===== BugPK: accept zjcdn direct link only; null on any failure =====
-async function _bugpkGetZjcdn(originalUrl) {
-  try {
-    var bpRes = await _bugpk2Fetch(originalUrl);
-    if (!bpRes.ok) return null;
-    var bpJson = await bpRes.json();
-    if (bpJson.code !== 200 || !bpJson.data) return null;
-    var bpData = bpJson.data;
-    // ?????zjcdn ???? video_backup????????????? images ??
-    var bpUrl = bpData.url || '';
-    if (bpUrl && bpUrl.indexOf('http') === 0 && bpUrl.indexOf('aweme.snssdk.com') < 0) {
-      return { ok: true, result: _buildDouyinOk(bpData, bpUrl, false) };
-    }
-    if (bpData.video_backup && bpData.video_backup.length) {
-      var bestBbUrl = '', bestBbBr = -1;
-      for (var bbi = 0; bbi < bpData.video_backup.length; bbi++) {
-        var bbUrl = bpData.video_backup[bbi] && bpData.video_backup[bbi].url || '';
-        if (bbUrl && bbUrl.indexOf('http') === 0 && bbUrl.indexOf('aweme.snssdk.com') < 0) {
-          var bbBrMatch = bbUrl.match(/[?&]br=(\\d+)/);
-          var bbBr = bbBrMatch ? parseInt(bbBrMatch[1]) : 0;
-          if (bbBr > bestBbBr) { bestBbBr = bbBr; bestBbUrl = bbUrl; }
-        }
-      }
-      if (bestBbUrl) return { ok: true, result: _buildDouyinOk(bpData, bestBbUrl, false) };
-    }
-    // ===== 动图/实况照片(live_photo)：每个元素带 image + video，视频为无水印直链 =====
-    if (bpData.live_photo && bpData.live_photo.length) {
-      var lpVideos = [];
-      var lpImages = [];
-      for (var lpi = 0; lpi < bpData.live_photo.length; lpi++) {
-        var lpItem = bpData.live_photo[lpi] || {};
-        var lpVid = lpItem.video || '';
-        var lpImg = lpItem.image || '';
-        if (lpVid && lpVid.indexOf('http') === 0 && lpVideos.indexOf(lpVid) < 0) lpVideos.push(lpVid);
-        if (lpImg && lpImg.indexOf('http') === 0 && lpImages.indexOf(lpImg) < 0) lpImages.push(lpImg);
-      }
-      if (lpVideos.length) {
-        if (lpImages.length) bpData.images = lpImages;
-        return { ok: true, result: _buildDouyinOk(bpData, lpVideos[0], false, lpVideos) };
-      }
-    }
-    // ?? zjcdn ??????????BugPK ??????? images?
-    var bpImages = _extractImageList(bpData.images);
-    if (bpImages.length) {
-      return { ok: true, result: _buildDouyinOk(bpData, '', true) };
-    }
-    return null;
-  } catch (e) { return null; }
-}
 
 
 // 
@@ -625,6 +468,8 @@ const PLATFORM_NAMES = {
   xiaohongshu: '小红书',
   weibo: '微博',
   weixin: '微信视频',
+  facebook: 'Facebook',
+  instagram: 'Instagram',
 };
 
 function ok(platform, data) {
@@ -645,6 +490,8 @@ function detectPlatform(url) {
   if (/xiaohongshu\.com|xhslink\.com|xhslink\.cn|xhs\.cn/.test(url)) return 'xiaohongshu';
   if (/weibo\.com/.test(url) || /t\.cn/.test(url)) return 'weibo';
   if (/weixin\.qq\.com\/sph/.test(url) || /channels\.weixin\.qq\.com/.test(url) || /finder\.video\.qq\.com/.test(url)) return 'weixin';
+  if (/instagram\.com|instagr\.am/.test(url)) return 'instagram';
+  if (/facebook\.com|fb\.watch|fb\.me/.test(url)) return 'facebook';
   return 'unknown';
 }
 
@@ -1019,7 +866,7 @@ async function parseDouyin(originalUrl) {
   var cached = _cacheGet(cacheKey);
   if (cached) return cached;
 
-  // 优先自抓取（不依赖BugPK）
+  // 优先自抓取（免 Cookie、无第三方依赖）
   try {
     var direct = await parseDouyinDirect(originalUrl);
     if (direct && direct.code === 200 && direct.data && direct.data.url) {
@@ -1029,596 +876,11 @@ async function parseDouyin(originalUrl) {
       _cacheSet(cacheKey, direct);
       return direct;
     }
-    // ★自抓取失败【不能】直接 return：否则下面的 BugPK 兜底 / 统一兜底永远跑不到，
-    // 抖音一被风控（返回 "Blocked by ..." 而不是 JSON）就整条解析失败。
-    // 这里只记录原因，继续往下走兜底（与可用的 520api 版一致）。
-    if (direct && direct.msg) console.log('抖音自抓取未成功，转兜底: ' + direct.msg);
+    if (direct && direct.msg) console.log('抖音自抓取未成功: ' + direct.msg);
   } catch(e) { console.error('抖音自抓取异常:', e && e.message ? e.message : e); }
 
-  // 自抓取失败才用BugPK兜底
-  var bpPrimary = await _bugpkGetZjcdn(originalUrl);
-  if (bpPrimary) {
-    if (bpPrimary.result) { bpPrimary.result.msg = '解析成功【BugPK兜底】'; bpPrimary.result.source = 'bugpk'; }
-    _cacheSet(cacheKey, bpPrimary.result);
-    return bpPrimary.result;
-  }
-
-  // 统一兜底：BugPK2.0 → 520api
-  var fb = await _universalFallback(originalUrl, 'douyin');
-  if (fb) { var rOk = ok('douyin', fb); rOk.msg = '解析成功【统一兜底】'; rOk.source = 'universal'; return rOk; }
-
-  return fail('抖音解析失败: 所有兜底均未成功');
+  return fail('抖音解析失败: ' + ((direct && direct.msg) || '自抓取未成功'));
 }
-async function parseBilibili(originalUrl) {
-  var realUrl = originalUrl;
-  if (realUrl.includes('b23.tv')) realUrl = await resolveRedirect(realUrl);
-
-  var bvMatch = realUrl.match(/BV[0-9A-Za-z]+/);
-  if (!bvMatch) {
-    var avMatch = realUrl.match(/av(\d+)/i);
-  if (!avMatch) return fail('\u672a\u8bc6\u522b\u5230AV\u53f7');
-    bvMatch = { 0: avMatch[0] };
-  }
-  var bvid = bvMatch[0];
-  var info = null;
-  var videoUrl = '';
-
-  // 
-  try {
-    var vr = await fetch('https://api.bilibili.com/x/web-interface/view?bvid=' + bvid, {
-      headers: { 'User-Agent': UA, 'Referer': 'https://www.bilibili.com/', 'Accept': 'application/json' },
-    });
-    if (vr.ok) {
-      var vj = await vr.json();
-      if (vj.data) {
-        var vd = vj.data;
-        info = {
-          title: vd.title || '', desc: vd.desc || '', pic: vd.pic || '',
-          owner: vd.owner || { name: '', mid: '', face: '' },
-          cid: vd.cid || 0, aid: vd.aid || 0,
-        };
-      }
-    }
-  } catch(e) {}
-
-  // 
-  if (!info || !videoUrl) {
-    try {
-      var bpRes = await _bugpk2Fetch(originalUrl);
-      if (bpRes.ok) {
-        var bpJson = await bpRes.json();
-        if (bpJson.code === 200 && bpJson.data) {
-          var bpData = bpJson.data;
-          if (!info) {
-            info = {
-              title: bpData.title || bpData.desc || '',
-              desc: bpData.desc || bpData.title || '',
-              pic: bpData.cover || '',
-              owner: { name: (bpData.author && bpData.author.name) || bpData.auther || bpData.author_name || bpData.nickname || '', mid: (bpData.author && bpData.author.id) || bpData.author_id || bpData.uid || '', face: (bpData.author && bpData.author.avatar) || bpData.avatar || bpData.author_avatar || bpData.face || '' },
-              cid: 0, aid: 0,
-            };
-          }
-          if (!videoUrl) videoUrl = bpData.url || '';
-          if (!info.title && bpData.title) info.title = bpData.title;
-          if (!info.pic && bpData.cover) info.pic = bpData.cover;
-        }
-      }
-    } catch(e) {}
-  }
-
-  if (!info || !videoUrl) {
-    // Vercel ????
-    try {
-      var vcRes = await fetch('https://bili-parse-xrg9.vercel.app/?url=' + encodeURIComponent(originalUrl), {
-        headers: { 'User-Agent': UA, 'Accept': 'application/json' },
-      });
-      if (vcRes.ok) {
-        var vcJson = await vcRes.json();
-        if (vcJson.code === 200 && vcJson.data) {
-          var vcData = vcJson.data;
-          if (!info) {
-            info = { title: vcData.title || '', desc: vcData.desc || '', pic: vcData.cover || '', owner: { name: (vcData.author && vcData.author.name) || '', mid: (vcData.author && vcData.author.id) || '', face: (vcData.author && vcData.author.avatar) || '' }, cid: 0, aid: 0 };
-          }
-          if (!videoUrl) videoUrl = vcData.url || '';
-          if (!info.title && vcData.title) info.title = vcData.title;
-          if (!info.pic && vcData.cover) info.pic = vcData.cover;
-        }
-      }
-    } catch(e) {}
-  }
-
-  if (!info) return fail('\u83b7\u53d6B\u7ad9\u89c6\u9891\u4fe1\u606f\u5931\u8d25\uff0c\u53ef\u80fd\u88ab\u6d77\u5916IP\u9650\u5236');
-
-  // 
-  if (!videoUrl && info.cid && info.aid) {
-    try {
-      var pr = await fetch('https://api.bilibili.com/x/player/playurl?avid=' + info.aid + '&cid=' + info.cid + '&qn=80&fnval=16&fourk=1', {
-        headers: { 'User-Agent': UA, 'Referer': 'https://www.bilibili.com/', 'Accept': 'application/json' },
-      });
-      if (pr.ok) {
-        var pj = await pr.json();
-        if (pj.code === 0 && pj.data) {
-          var d = pj.data;
-          if (d.dash && d.dash.video && d.dash.video.length) videoUrl = d.dash.video[0].baseUrl || d.dash.video[0].base_url || '';
-          if (!videoUrl && d.durl && d.durl.length) videoUrl = d.durl[0].url;
-        }
-      }
-    } catch(e) {}
-  }
-  // 
-  if (info && (!info.owner || !info.owner.mid) && bvid) {
-    try {
-      var midRes = await fetch('https://api.bilibili.com/x/web-interface/view?bvid=' + bvid, {
-        headers: { 'User-Agent': UA, 'Referer': 'https://www.bilibili.com/', 'Accept': 'application/json' },
-      });
-      if (midRes.ok) {
-        var midJson = await midRes.json();
-        if (midJson.data && midJson.data.owner && midJson.data.owner.mid) {
-          if (!info.owner) info.owner = {};
-          info.owner.mid = midJson.data.owner.mid;
-          if (!info.owner.name) info.owner.name = midJson.data.owner.name || '';
-          if (!info.owner.face) info.owner.face = midJson.data.owner.face || '';
-        }
-      }
-    } catch(e) {}
-  }
-
-
-  return ok('bilibili', {
-    type: 'video', title: info.title || '', desc: info.desc || '',
-    author: { name: (info.owner && info.owner.name) || '', id: (info.owner && info.owner.mid && String(info.owner.mid)) || '', avatar: (info.owner && info.owner.face) || '' },
-    cover: info.pic || '', url: videoUrl || '', images: [],
-  });
-}
-
-// ===== ???? =====
-
-async function parseKuaishou(originalUrl) {
-  var realUrl = await resolveRedirect(originalUrl);
-  var html = await fetchHtml(realUrl, { Referer: 'https://www.kuaishou.com/' });
-  var photoIdMatch = realUrl.match(/photoId[=\/](\d+)/);
-  var currentPhotoId = photoIdMatch ? photoIdMatch[1] : null;
-
-  var isValidUid = function (v) { return !!v && /^\d+$/.test(String(v)); };
-
-  // 
-  // 
-  var BAD_NAMES = ['???????', '??????', '???????', '?????', '????????', 'δ????', '????', 'kwai user', 'KuaiShou User', 'null', 'undefined'];
-  // 
-  var GARBAGE_PATTERN = /^[\???\uFFFD\*\-_=.\s]+$/;
-  var isGarbageName = function (v) {
-    if (v === null || v === undefined) return true;
-    var s = String(v).trim();
-    if (!s) return true;
-    if (BAD_NAMES.indexOf(s) !== -1) return true;
-    if (GARBAGE_PATTERN.test(s)) return true;
-    return false;
-  };
-  var isValidName = function (v) { return !isGarbageName(v); };
-
-  // 
-  function decodeText(s) {
-    if (!s) return s;
-    try {
-      return String(s)
-        .replace(/\\u([0-9a-fA-F]{4})/g, function (_, hex) { return String.fromCharCode(parseInt(hex, 16)); })
-        .replace(/&amp;/g, '&').replace(/&quot;/g, '"').replace(/&#39;/g, "'")
-        .replace(/&lt;/g, '<').replace(/&gt;/g, '>');
-    } catch (e) { return s; }
-  }
-
-  function normalizeUrl(u) {
-    if (!u) return u;
-    u = String(u).replace(/\\u002F/g, '/').replace(/\\\//g, '/');
-    if (u.indexOf('http://') === 0) u = 'https://' + u.substring(7);
-    return u;
-  }
-
-  // 
-  function validAuthor(user) {
-    if (!user || typeof user !== 'object') return null;
-    var uid = user.id || user.userId || user.eid;
-    var name = decodeText(user.name || user.nickname || '');
-    if (!isValidUid(uid)) return null;
-    if (!isValidName(name)) return null;
-    if (user.photoId && currentPhotoId && String(user.photoId) !== String(currentPhotoId)) return null;
-    return { id: String(uid), name: name || '', avatar: normalizeUrl(user.avatar || user.headUrl || user.headerUrl || '') };
-  }
-
-  // 
-  function extractVideo(html) {
-    var videoUrl = '', title = '', cover = '';
-    var patterns = [/"srcUrl"\s*:\s*"([^"]+)"/, /"playUrl"\s*:\s*"([^"]+)"/, /"url"\s*:\s*"([^"]*\.(?:mp4|m3u8)[^"]*)"/, /video-url="([^"]+)"/, /data-url="([^"']+)"/];
-    for (var i = 0; i < patterns.length; i++) {
-      var m = html.match(patterns[i]);
-      if (m) { videoUrl = m[1].replace(/\\u002F/g, '/').replace(/\\\//g, '/'); break; }
-    }
-    var ogT = html.match(/<meta[^>]*property="og:title"[^>]*content="([^"]+)"/);
-    if (ogT) title = ogT[1];
-    var ogI = html.match(/<meta[^>]*property="og:image"[^>]*content="([^"]+)"/);
-    if (ogI) cover = ogI[1];
-    var ogV = html.match(/<meta[^>]*property="og:video"[^>]*content="([^"]+)"/);
-    if (ogV && !videoUrl) videoUrl = ogV[1];
-    var ogVU = html.match(/<meta[^>]*property="og:video:url"[^>]*content="([^"]+)"/);
-    if (ogVU && !videoUrl) videoUrl = ogVU[1];
-    if (!cover) { var c2 = html.match(/"coverUrl"\s*:\s*"([^"]+)"/); if (c2) cover = c2[1].replace(/\\u002F/g, '/').replace(/\\\//g, '/'); }
-    if (!cover) { var c3 = html.match(/"poster"\s*:\s*"([^"]+)"/); if (c3) cover = c3[1].replace(/\\u002F/g, '/').replace(/\\\//g, '/'); }
-    if (!cover) { var c4 = html.match(/"cover"\s*:\s*"([^"]+)"/); if (c4) cover = c4[1].replace(/\\u002F/g, '/').replace(/\\\//g, '/'); }
-    if (!cover) { var c5 = html.match(/"thumbnail"\s*:\s*"([^"]+)"/); if (c5) cover = c5[1].replace(/\\u002F/g, '/').replace(/\\\//g, '/'); }
-    if (!cover) { var c6 = html.match(/"thumb"\s*:\s*"([^"]+)"/); if (c6) cover = c6[1].replace(/\\u002F/g, '/').replace(/\\\//g, '/'); }
-    if (!cover) { var upic = html.match(/https?:\/\/[^"']*yximgs\.com\/upic\/[^"']+\.jpg[^"']*/i); if (upic) cover = upic[0].replace(/&amp;/g, '&'); }
-    if (!title) {
-      var tMatch = html.match(/"caption"\s*:\s*"([^"]+)"/);
-      if (!tMatch) tMatch = html.match(/"title"\s*:\s*"([^"]+)"\s*,\s*"coverUrl"/);
-      if (tMatch) title = tMatch[1];
-    }
-    return { videoUrl: videoUrl || '', title: title || '', cover: cover || '' };
-  }
-
-  // 
-  function fillAvatarIfMissing(author, html) {
-    if (!author || author.avatar) return author;
-    var av = html.match(/"avatar"\s*:\s*"([^"]+)"/) || html.match(/"headUrl"\s*:\s*"([^"]+)"/) || html.match(/"userAvatar"\s*:\s*"([^"]+)"/) || html.match(/"headerUrl"\s*:\s*"([^"]+)"/);
-    if (av) author.avatar = normalizeUrl(av[1]);
-    return author;
-  }
-
-  // 
-  function deepFindAuthorInJSON(obj, depth) {
-    if (!obj || typeof obj !== 'object' || depth > 15) return null;
-    var author = validAuthor(obj);
-    if (author) return author;
-    if (obj.photo && obj.photo.user) { var r = validAuthor(obj.photo.user); if (r) return r; }
-    if (obj.photoAuthor) { var r = validAuthor(obj.photoAuthor); if (r) return r; }
-    if (obj.author && obj.photoId) { var r = validAuthor(obj.author); if (r) return r; }
-    if (obj.video && obj.video.author) { var r = validAuthor(obj.video.author); if (r) return r; }
-    if (obj.post && obj.post.author) { var r = validAuthor(obj.post.author); if (r) return r; }
-    for (var k in obj) {
-      if (k === 'comment' || k === 'comments' || k === 'music' || k === 'feed' || k === 'related') continue;
-      var r = deepFindAuthorInJSON(obj[k], depth + 1);
-      if (r) return r;
-    }
-    return null;
-  }
-
-  function findFromNextData(html) {
-    var jsonMatch = html.match(/<script[^>]*id="__NEXT_DATA__"[^>]*>([\s\S]*?)<\/script>/);
-    if (!jsonMatch) return null;
-    try {
-      var nd = JSON.parse(jsonMatch[1].replace(/undefined/g, 'null'));
-      return deepFindAuthorInJSON(nd, 0);
-    } catch (e) { return null; }
-  }
-
-  // 
-  function findFromInitState(html) {
-    var initMatch = html.match(/window\.INIT_STATE\s*=\s*(\{[\s\S]*?\});/);
-    if (!initMatch) return null;
-    try {
-      var initRaw = initMatch[1].replace(/\\u002F/g, "/").replace(/\\u003E/g, ">").replace(/\\u003C/g, "<");
-      var photoMatch = initRaw.match(/"userId"\s*:\s*(\d+)[\s\S]{0,300}?"userName"\s*:\s*"([^"]+)"/);
-      if (!photoMatch) return null;
-      var avatar = '';
-      var avMatch = initRaw.match(/"avatar"\s*:\s*"([^"]+)"/) || initRaw.match(/"headUrl"\s*:\s*"([^"]+)"/) || initRaw.match(/"userAvatar"\s*:\s*"([^"]+)"/);
-      if (avMatch) avatar = avMatch[1];
-      return validAuthor({ id: photoMatch[1], name: photoMatch[2], avatar: avatar });
-    } catch (e) {}
-    return null;
-  }
-
-  // 
-  function findFromHtmlMeta(html) {
-    var m = html.match(/"user"\s*:\s*\{[\s\S]{0,500}?"id"\s*:\s*"(\d+)"/);
-    if (!m) return null;
-    var name = '';
-    var ogA = html.match(/<meta[^>]*name="author"[^>]*content="([^"]+)"/);
-    if (ogA) name = decodeText(ogA[1]);
-    return validAuthor({ id: m[1], name: name });
-  }
-
-  var video = extractVideo(html);
-  var finalAuthor = null;
-
-  // 
-  finalAuthor = findFromNextData(html);
-  if (!finalAuthor) finalAuthor = findFromInitState(html);
-  if (!finalAuthor) finalAuthor = findFromHtmlMeta(html);
-
-  if (!finalAuthor || !video.videoUrl) {
-    try {
-      var res = await _bugpk2Fetch(originalUrl);
-      if (res.ok) {
-        var json = await res.json();
-        var d = json && json.data;
-        if (d) {
-          if (!finalAuthor) {
-            finalAuthor = validAuthor({ id: d.author && d.author.id, name: d.author && d.author.name, avatar: d.author && d.author.avatar });
-          }
-          if (!video.videoUrl && d.url) video.videoUrl = d.url;
-          if (!video.cover && d.cover) video.cover = d.cover;
-          if (!video.title && d.title) video.title = d.title;
-          // 提取图集图片
-          if (d.images && d.images.length > 0) {
-            if (!video.images) video.images = [];
-            video.images = d.images.filter(u => u && !u.includes('notinline') && u.startsWith('http'));
-          }
-          // ===== 动图/实况照片(live_photo)：提取视频列表 =====
-          if (d.live_photo && d.live_photo.length) {
-            var ksLpVideos = [];
-            var ksLpImages = [];
-            for (var kslpi = 0; kslpi < d.live_photo.length; kslpi++) {
-              var ksLpItem = d.live_photo[kslpi] || {};
-              var ksLpVid = ksLpItem.video || '';
-              var ksLpImg = ksLpItem.image || '';
-              if (ksLpVid && ksLpVid.indexOf('http') === 0 && ksLpVideos.indexOf(ksLpVid) < 0) ksLpVideos.push(ksLpVid);
-              if (ksLpImg && ksLpImg.indexOf('http') === 0 && ksLpImages.indexOf(ksLpImg) < 0) ksLpImages.push(ksLpImg);
-            }
-            if (ksLpVideos.length) {
-              if (!video.videoUrl) video.videoUrl = ksLpVideos[0];
-              if (!video.videoList) video.videoList = [];
-              video.videoList = video.videoList.concat(ksLpVideos);
-              if (ksLpImages.length && (!video.images || !video.images.length)) video.images = ksLpImages;
-            }
-          }
-        }
-      }
-    } catch (e) {}
-  }
-
-  // 
-  finalAuthor = fillAvatarIfMissing(finalAuthor, html);
-
-  if (!video.videoUrl && !video.cover) return fail('\u672a\u63d0\u53d6\u5230\u5feb\u624b\u89c6\u9891\u5730\u5740');
-  // 兜底：从页面 JSON 数据中取真实图片
-  if ((!video.images || !video.images.length) && !video.videoUrl) {
-    var photoMatch = html.match(/\"photo\"\s*:\s*\{[^}]+\"coverUrls\"\s*:\s*\[([^\]]+)\]/);
-    if (photoMatch) {
-      var urls = photoMatch[1].match(/\"url\"\s*:\s*\"([^\"]+)\"/g);
-      if (urls && urls.length > 0) {
-        video.images = [];
-        urls.forEach(function(u) {
-          var pu = u.match(/\"url\"\s*:\s*\"([^\"]+)\"/);
-          if (pu) video.images.push(pu[1].replace(/\\u002F/g, '/'));
-        });
-      }
-    }
-    if ((!video.images || !video.images.length) && video.cover && video.cover.indexOf('yximgs') >= 0) {
-      video.images = [video.cover];
-    }
-  }
-
-    var ksImages = (video.images && video.images.length > 0) ? video.images : [];
-  var ksVideoList = (video.videoList && video.videoList.length > 0) ? video.videoList : [];
-  var ksRet = {
-    type: (video.videoUrl || ksVideoList.length) ? 'video' : (ksImages.length ? 'image' : 'video'),
-    title: video.title || '',
-    desc: video.title || '',
-    author: finalAuthor || { name: '', id: '', avatar: '' },
-    cover: video.cover || '',
-    url: (video.videoUrl || ksVideoList.length) ? (video.videoUrl || ksVideoList[0] || '') : (ksImages.length ? '' : (video.videoUrl || '')),
-    images: ksImages,
-  };
-  if (ksVideoList.length) ksRet.videoList = ksVideoList;
-  return ok('kuaishou', ksRet);
-}
-
-// ===== С????=====
-
-async function parseXiaohongshu(originalUrl) {
-  var realUrl = await resolveRedirect(originalUrl);
-  var videoUrl = '', title = '', cover = '', authorName = '', authorAvatar = '', authorId = '', images = [], xhsVideoList = [];
-  var html = await fetchHtml(realUrl, { Referer: 'https://www.xiaohongshu.com/' });
-
-  // 
-  var stateStart = html.indexOf('__INITIAL_STATE__=');
-  var noteIsVideoType = false;
-  if (stateStart >= 0) {
-    stateStart += '__INITIAL_STATE__='.length;
-    while (stateStart < html.length && (html[stateStart] === ' ' || html[stateStart] === '"')) stateStart++;
-    if (html[stateStart] === '{') {
-      var depth = 1, inStr = false, escape = false, endIdx = stateStart + 1;
-      for (; endIdx < html.length && depth > 0; endIdx++) {
-        var ch = html[endIdx];
-        if (escape) { escape = false; continue; }
-        if (ch === '\\' && inStr) { escape = true; continue; }
-        if (ch === '"' && !escape) { inStr = !inStr; continue; }
-        if (inStr) continue;
-        if (ch === '{') depth++;
-        if (ch === '}') depth--;
-      }
-      if (depth === 0) {
-        try {
-          var state = JSON.parse(html.substring(stateStart, endIdx).replace(/undefined/g, 'null'));
-          var noteIdFromUrl = (realUrl || originalUrl).match(/\/(?:explore|discovery\/)?item\/([a-f0-9]+)/);
-          var noteData = null;
-          if (state.noteData && state.noteData.data && state.noteData.data.noteData) {
-            noteData = state.noteData.data.noteData;
-          }
-          if (!noteData && state.note && state.note.noteDetailMap) {
-            var noteDetail = state.note.noteDetailMap;
-            var keys = Object.keys(noteDetail);
-            var targetKey = null, matchedByUrl = false;
-            if (noteIdFromUrl) {
-              var urlNoteId = noteIdFromUrl[1];
-              if (noteDetail[urlNoteId]) { targetKey = urlNoteId; matchedByUrl = true; }
-              else {
-                for (var ki = 0; ki < keys.length; ki++) {
-                  var kv = keys[ki];
-                  var innerNote = noteDetail[kv] && noteDetail[kv].note;
-                  if (innerNote) {
-                    var innerId = innerNote.noteId || innerNote.id || innerNote.note_id || '';
-                    if (innerId === urlNoteId || kv.indexOf(urlNoteId) >= 0 || urlNoteId.indexOf(kv) >= 0) { targetKey = kv; matchedByUrl = true; break; }
-                  }
-                }
-              }
-            }
-            if (targetKey && matchedByUrl) {
-              noteData = noteDetail[targetKey] && noteDetail[targetKey].note;
-            }
-          }
-          if (noteData) {
-            if (noteData.type === 'video') noteIsVideoType = true;
-            if (!title) title = noteData.title || noteData.desc || '';
-            if (noteData.user) {
-              if (!authorName) authorName = noteData.user.nickname || noteData.user.nickName || noteData.user.name || '';
-              if (!authorAvatar) authorAvatar = noteData.user.avatar || noteData.user.headUrl || noteData.user.avatarUrl || '';
-              if (!authorId) authorId = noteData.user.userId || noteData.user.user_id || noteData.user.id || noteData.userId || '';
-              if (authorAvatar && authorAvatar.indexOf('http') !== 0 && authorAvatar.indexOf('//') !== 0) {
-                authorAvatar = 'https://sns-avatar-qc.xhscdn.com/avatar/' + authorAvatar + '?imageView2/2/w/120/format/jpg';
-              }
-            }
-            if (!cover && noteData.cover) cover = noteData.cover.urlDefault || noteData.cover.url || noteData.cover.urlDefault || '';
-            if (!videoUrl && noteData.video) {
-              var candidates = [];
-              if (noteData.video.media && noteData.video.media.stream) {
-                var s = noteData.video.media.stream;
-                (s.h264 || []).forEach(function(x) { candidates.push(x); });
-                (s.h265 || []).forEach(function(x) { candidates.push(x); });
-              }
-              if (noteData.video.masterUrl) candidates.push({masterUrl: noteData.video.masterUrl});
-              if (noteData.video.url) candidates.push({masterUrl: noteData.video.url});
-              if (noteData.video.videoUrl) candidates.push({masterUrl: noteData.video.videoUrl});
-              if (noteData.video.playUrl) candidates.push({masterUrl: noteData.video.playUrl});
-              if (noteData.video.play_addr) candidates.push({masterUrl: noteData.video.play_addr});
-              videoUrl = pickBestVideoUrl(candidates);
-            }
-            if (noteData.imageList && noteData.imageList.length) {
-              noteData.imageList.forEach(function(img) {
-                var iu = img.urlDefault || img.url || '';
-                if (iu) images.push( iu.indexOf('sns-webpic-qc.xhscdn.com') >= 0 ? iu.replace(/^(?:https?:)?\/\/sns-webpic-qc\.xhscdn\.com\/[^/]+\/[^/]+\/([^!]+)(?:!\w+)?$/, 'https://ci.xiaohongshu.com/$1?imageView2/2/w/0/format/jpg/v3&c=v1') : iu );
-                // 动图/实况照片：提取视频URL（直接取第一个masterUrl，不经过pickBestVideoUrl）
-                if (img.livePhoto && img.stream) {
-                  var lpVid = '';
-                  if (img.stream.h264 && img.stream.h264.length) {
-                    lpVid = img.stream.h264[0].masterUrl || img.stream.h264[0].url || '';
-                  }
-                  if (!lpVid && img.stream.h265 && img.stream.h265.length) {
-                    lpVid = img.stream.h265[0].masterUrl || img.stream.h265[0].url || '';
-                  }
-                  if (lpVid) {
-                    lpVid = lpVid.replace(/\\u002F/g, '/').replace(/\\\//g, '/');
-                    if (lpVid.indexOf('http://') === 0) lpVid = 'https://' + lpVid.substring(7);
-                  }
-                  if (lpVid && xhsVideoList.indexOf(lpVid) < 0) xhsVideoList.push(lpVid);
-                }
-              });
-            }
-          }
-        } catch(e) {}
-      }
-    }
-  }
-
-  // 
-  if (!videoUrl) {
-    var muRegex = /"masterUrl"\s*:\s*"([^"]+)"/g;
-    var muMatch;
-    var url309 = '', url258 = '', urlOther = '';
-    while ((muMatch = muRegex.exec(html)) !== null) {
-      var mu = muMatch[1].replace(/\\u002F/g, '/').replace(/\\\//g, '/');
-      if (mu.indexOf('http://') === 0) mu = 'https://' + mu.substring(7);
-      if (mu.indexOf('_309') > 0) { if (!url309) url309 = mu; }
-      else if (mu.indexOf('_258') > 0) { if (!url258) url258 = mu; }
-      else if (!urlOther && mu.indexOf('_259') < 0 && (mu.indexOf('.mp4') > 0 || mu.indexOf('.m3u8') > 0)) { urlOther = mu; }
-    }
-    if (url309) videoUrl = url309;
-    else if (url258) videoUrl = url258;
-    else if (urlOther) videoUrl = urlOther;
-  }
-
-  // 
-  if (!title) {
-    var h1Match = html.match(/note-card-title[^>]*><!--\[-->([^<]+)/);
-    if (h1Match && h1Match[1].trim()) title = h1Match[1].trim();
-  }
-  if (!cover) {
-    var posterMatch = html.match(/id=["']video_note_poster["'][^>]*src=["']([^"']+)["']/);
-    if (posterMatch) cover = posterMatch[1];
-    if (!cover) { var ogI = html.match(/<meta[^>]*property=["']og:image["'][^>]*content=["']([^"']+)["']/); if (ogI) cover = ogI[1]; }
-  }
-  if (title && (!authorName || !authorId)) {
-    var uidPos = html.indexOf('"userId"');
-    if (uidPos >= 0) {
-      var userChunk = html.substring(Math.max(0, uidPos - 8000), Math.min(html.length, uidPos + 8000));
-      if (!authorName) { var nMatch = userChunk.match(/"(?:nickname|nickName)"\s*:\s*"([^"]+)"/); if (nMatch) authorName = nMatch[1]; }
-      if (!authorId) { var uMatch = userChunk.match(/"userId"\s*:\s*"([^"]+)"/); if (uMatch) authorId = uMatch[1]; }
-      if (!authorAvatar) { var aMatch = userChunk.match(/"(?:avatar|avatar_url|headUrl)"\s*:\s*"([^"]+)"/); if (aMatch) authorAvatar = aMatch[1]; }
-    }
-  }
-
-  if (!videoUrl && !images.length && !cover) return fail('\u672a\u63d0\u53d6\u5230\u5c0f\u7ea2\u4e66\u5185\u5bb9');
-
-  // ===== BugPK 兜底：始终尝试获取动图live_photo完整视频列表（不覆盖已有videoUrl） =====
-
-  if (!xhsVideoList.length) {
-    try {
-      var xhsBpRes = await _bugpk2Fetch(originalUrl);
-      if (xhsBpRes.ok) {
-        var xhsBpJson = await xhsBpRes.json();
-        var xhsBpData = xhsBpJson && xhsBpJson.data;
-        if (xhsBpData) {
-          if (!title && xhsBpData.title) title = xhsBpData.title;
-          if (!cover && xhsBpData.cover) cover = xhsBpData.cover;
-          if (!authorName && xhsBpData.author && xhsBpData.author.name) authorName = xhsBpData.author.name;
-          if (!authorId && xhsBpData.author && xhsBpData.author.id) authorId = String(xhsBpData.author.id);
-          if (!authorAvatar && xhsBpData.author && xhsBpData.author.avatar) authorAvatar = xhsBpData.author.avatar;
-          if (!videoUrl && xhsBpData.url && xhsBpData.url.indexOf('http') === 0) videoUrl = xhsBpData.url;
-          if (!images.length && xhsBpData.images && xhsBpData.images.length) images = xhsBpData.images.filter(function(u){ return u && u.indexOf('http') === 0; });
-          // 动图/实况照片 live_photo（始终提取，不限制!videoUrl）
-          if (xhsBpData.live_photo && xhsBpData.live_photo.length) {
-            for (var xhslpi = 0; xhslpi < xhsBpData.live_photo.length; xhslpi++) {
-              var xhsLpItem = xhsBpData.live_photo[xhslpi] || {};
-              var xhsLpVid = xhsLpItem.video || '';
-              var xhsLpImg = xhsLpItem.image || '';
-              if (xhsLpVid && xhsLpVid.indexOf('http') === 0 && xhsVideoList.indexOf(xhsLpVid) < 0) xhsVideoList.push(xhsLpVid);
-              if (xhsLpImg && xhsLpImg.indexOf('http') === 0 && images.indexOf(xhsLpImg) < 0) images.push(xhsLpImg);
-            }
-            if (xhsVideoList.length && !videoUrl) videoUrl = xhsVideoList[0];
-          }
-        }
-      }
-    } catch(e) {}
-  }
-
-  // De-watermark all Xiaohongshu images regardless of extraction path
-  for (var di = 0; di < images.length; di++) {
-    var iu = images[di];
-    if (iu.indexOf('sns-webpic-qc.xhscdn.com') >= 0) {
-      images[di] = iu.replace(/^(?:https?:)?\/\/sns-webpic-qc\.xhscdn\.com\/[^\/]+\/[^\/]+\/([^!]+)(?:!\w+)?$/, 'https://ci.xiaohongshu.com/$1?imageView2/2/w/0/format/jpg/v3&c=v1');
-    }
-  }
-
-  var dataType = noteIsVideoType ? 'video' : (videoUrl || xhsVideoList.length ? 'video' : (images.length ? 'image' : 'video'));
-
-  var xhsRet = {
-    type: dataType, title: title || '', desc: title || '',
-    author: { name: authorName || '', id: authorId || '', avatar: authorAvatar || '' },
-    cover: cover || '', url: videoUrl || (xhsVideoList.length ? xhsVideoList[0] : ''), images: images,
-  };
-  if (xhsVideoList.length) xhsRet.videoList = xhsVideoList;
-  return ok('xiaohongshu', xhsRet);
-}
-
-// 
-function pickBestVideoUrl(candidates) {
-  var best309 = '', best258 = '';
-  for (var ti = 0; ti < candidates.length; ti++) {
-    var cdd = candidates[ti];
-    var allUrls = [cdd.masterUrl, cdd.url].concat(cdd.backupUrls || []);
-    for (var ui = 0; ui < allUrls.length; ui++) {
-      var u = allUrls[ui];
-      if (u) {
-        u = u.replace(/\\u002F/g, '/').replace(/\\\//g, '/');
-        if (u.indexOf('http://') === 0) u = 'https://' + u.substring(7);
-        if (u.indexOf('_309') > 0 && (u.indexOf('.mp4') > 0 || u.indexOf('.m3u8') > 0)) { if (!best309) best309 = u; }
-        else if (u.indexOf('_258') > 0 && (u.indexOf('.mp4') > 0 || u.indexOf('.m3u8') > 0)) { if (!best258) best258 = u; }
-      }
-    }
-  }
-  return best309 || best258 || '';
-}
-
-
 async function parseBilibili(originalUrl) {
   var realUrl = originalUrl;
   if (realUrl.includes('b23.tv')) realUrl = await resolveRedirect(realUrl);
@@ -1651,53 +913,8 @@ async function parseBilibili(originalUrl) {
     }
   } catch(e) {}
 
-  // 
-  if (!info || !videoUrl) {
-    try {
-      var bpRes = await _bugpk2Fetch(originalUrl);
-      if (bpRes.ok) {
-        var bpJson = await bpRes.json();
-        if (bpJson.code === 200 && bpJson.data) {
-          var bpData = bpJson.data;
-          if (!info) {
-            info = {
-              title: bpData.title || bpData.desc || '',
-              desc: bpData.desc || bpData.title || '',
-              pic: bpData.cover || '',
-              owner: { name: (bpData.author && bpData.author.name) || bpData.auther || bpData.author_name || bpData.nickname || '', mid: (bpData.author && bpData.author.id) || bpData.author_id || bpData.uid || '', face: (bpData.author && bpData.author.avatar) || bpData.avatar || bpData.author_avatar || bpData.face || '' },
-              cid: 0, aid: 0,
-            };
-          }
-          if (!videoUrl) videoUrl = bpData.url || '';
-          if (!info.title && bpData.title) info.title = bpData.title;
-          if (!info.pic && bpData.cover) info.pic = bpData.cover;
-        }
-      }
-    } catch(e) {}
-  }
 
-  if (!info || !videoUrl) {
-    // Vercel 兜底
-    try {
-      var vcRes = await fetch('https://bili-parse-xrg9.vercel.app/?url=' + encodeURIComponent(originalUrl), {
-        headers: { 'User-Agent': UA, 'Accept': 'application/json' },
-      });
-      if (vcRes.ok) {
-        var vcJson = await vcRes.json();
-        if (vcJson.code === 200 && vcJson.data) {
-          var vcData = vcJson.data;
-          if (!info) {
-            info = { title: vcData.title || '', desc: vcData.desc || '', pic: vcData.cover || '', owner: { name: (vcData.author && vcData.author.name) || '', mid: (vcData.author && vcData.author.id) || '', face: (vcData.author && vcData.author.avatar) || '' }, cid: 0, aid: 0 };
-          }
-          if (!videoUrl) videoUrl = vcData.url || '';
-          if (!info.title && vcData.title) info.title = vcData.title;
-          if (!info.pic && vcData.cover) info.pic = vcData.cover;
-        }
-      }
-    } catch(e) {}
-  }
-
-  if (!info) { var fb = await _universalFallback(originalUrl, 'bilibili'); if (fb) return ok('bilibili', fb); return fail('获取B站视频信息失败'); }
+  if (!info) return fail('获取B站视频信息失败');
 
   // 
   if (!videoUrl && info.cid && info.aid) {
@@ -1957,46 +1174,11 @@ async function parseKuaishou(originalUrl) {
       if (!finalAuthor.avatar && scAvatar) finalAuthor.avatar = normalizeUrl(scAvatar);
     }
   }
-  // BugPK 2.0 补全：SSR 作者信息不全时调用
-  var needAuthor = !finalAuthor || !finalAuthor.name || !finalAuthor.id;
-  var needVideo = !video.videoUrl;
-  if (needAuthor || needVideo) {
-    try {
-      var bpRes = await _bugpk2Fetch(originalUrl, 10000);
-      if (bpRes.ok) {
-        var bpJson = await bpRes.json();
-        var bd = bpJson && bpJson.data;
-        if (bd) {
-          if (needAuthor && bd.author) {
-            if (!finalAuthor) finalAuthor = { name: "", id: "", avatar: "" };
-            if (!finalAuthor.name && bd.author.name) finalAuthor.name = bd.author.name;
-            if (!finalAuthor.id && bd.author.id) finalAuthor.id = bd.author.id;
-            if (!finalAuthor.avatar && bd.author.avatar) finalAuthor.avatar = bd.author.avatar;
-          }
-          if (needVideo && bd.url) video.videoUrl = bd.url;
-          if (!video.cover && bd.cover) video.cover = bd.cover;
-          if (!video.title && bd.title) video.title = bd.title;
-          if (bd.images && bd.images.length && (!video.images || !video.images.length)) {
-            video.images = bd.images.filter(function(u){ return u && u.indexOf("http") === 0; });
-          }
-          if (bd.live_photo && bd.live_photo.length) {
-            var lpVids = [];
-            bd.live_photo.forEach(function(lp) { if (lp.video) lpVids.push(lp.video); });
-            if (lpVids.length) {
-              if (!video.videoUrl) video.videoUrl = lpVids[0];
-              if (!video.videoList) video.videoList = [];
-              video.videoList = video.videoList.concat(lpVids);
-            }
-          }
-        }
-      }
-    } catch(e) {}
-  }
 
   // 
   finalAuthor = fillAvatarIfMissing(finalAuthor, html);
 
-  if (!video.videoUrl && !video.cover) { var fb = await _universalFallback(originalUrl, 'kuaishou'); if (fb) return ok('kuaishou', fb); return fail('未提取到快手视频地址'); }
+  if (!video.videoUrl && !video.cover) return fail('未提取到快手视频地址');
   // 从页面 JSON 数据中取真实图片
   if ((!video.images || !video.images.length) && !video.videoUrl) {
     var photoMatch = html.match(/\"photo\"\s*:\s*\{[^}]+\"coverUrls\"\s*:\s*\[([^\]]+)\]/);
@@ -2283,42 +1465,6 @@ var title = "", cover = "", authorName = "", authorAvatar = "", authorId = "", i
   }
   }
 
-    // Step 4: BugPK fallback for douyin notes (with retry)
-  if (!videoList.length) {
-    for (var bpri = 0; bpri < 3 && !videoList.length; bpri++) {
-      try {
-        var bpNoteUrl = "https://www.douyin.com/note/" + noteId + "/";
-        var bpT = String(Date.now());
-        var bpRes3 = await _bugpk2Fetch(bpNoteUrl, 8000);
-        if (bpRes3.ok) {
-          var bpJson3 = await bpRes3.json();
-          if (bpJson3.code === 200 && bpJson3.data) {
-            if (bpJson3.data.live_photo && bpJson3.data.live_photo.length) {
-              bpJson3.data.live_photo.forEach(function(lp) {
-                if (lp.video && videoList.indexOf(lp.video) < 0) {
-                  videoList.push(lp.video);
-                  if (!videoUrl) videoUrl = lp.video;
-                }
-                if (lp.image && images.indexOf(lp.image) < 0) images.push(lp.image);
-              });
-            }
-            if (!title && (bpJson3.data.title || bpJson3.data.desc)) title = bpJson3.data.title || bpJson3.data.desc || "";
-            if (!cover && bpJson3.data.cover) cover = bpJson3.data.cover;
-            var bpA = bpJson3.data.author || bpJson3.data.extra || {};
-            if (!authorName) authorName = bpA.name || bpA.nickname || "";
-            if (!authorId) authorId = String(bpA.id || bpA.uid || "");
-            if (!authorAvatar) authorAvatar = bpA.avatar || "";
-            if (!videoUrl && bpJson3.data.url && bpJson3.data.url.indexOf("aweme.snssdk.com") < 0) videoUrl = bpJson3.data.url;
-            if (bpJson3.data.images && bpJson3.data.images.length) {
-              bpJson3.data.images.forEach(function(img) {
-                if (img && images.indexOf(img) < 0) images.push(img);
-              });
-            }
-          }
-        }
-      } catch(e) {}
-    }
-  }
   if (images.length > 0 || videoUrl) {
     return { type: videoUrl ? "video" : "image", title: title, desc: title || "",
       author: { name: authorName, id: authorId, avatar: authorAvatar },
@@ -2444,39 +1590,8 @@ async function parseXiaohongshu(originalUrl) {
     }
   }
 
-  if (!videoUrl && !images.length && !cover) { var fb = await _universalFallback(originalUrl, 'xiaohongshu'); if (fb) return ok('xiaohongshu', fb); return fail('未提取到小红书内容'); }
+  if (!videoUrl && !images.length && !cover) return fail('未提取到小红书内容');
 
-  // ===== BugPK 兜底：始终尝试获取动图live_photo完整视频列表（不覆盖已有videoUrl） =====
-
-  if (!xhsVideoList.length) {
-    try {
-      var xhsBpRes = await _bugpk2Fetch(originalUrl, 8000);
-      if (xhsBpRes.ok) {
-        var xhsBpJson = await xhsBpRes.json();
-        var xhsBpData = xhsBpJson && xhsBpJson.data;
-        if (xhsBpData) {
-          if (!title && xhsBpData.title) title = xhsBpData.title;
-          if (!cover && xhsBpData.cover) cover = xhsBpData.cover;
-          if (!authorName && xhsBpData.author && xhsBpData.author.name) authorName = xhsBpData.author.name;
-          if (!authorId && xhsBpData.author && xhsBpData.author.id) authorId = String(xhsBpData.author.id);
-          if (!authorAvatar && xhsBpData.author && xhsBpData.author.avatar) authorAvatar = xhsBpData.author.avatar;
-          if (!videoUrl && xhsBpData.url && xhsBpData.url.indexOf('http') === 0) videoUrl = xhsBpData.url;
-          if (!images.length && xhsBpData.images && xhsBpData.images.length) images = xhsBpData.images.filter(function(u){ return u && u.indexOf('http') === 0; });
-          // 动图/实况照片 live_photo（始终提取，不限制!videoUrl）
-          if (xhsBpData.live_photo && xhsBpData.live_photo.length) {
-            for (var xhslpi = 0; xhslpi < xhsBpData.live_photo.length; xhslpi++) {
-              var xhsLpItem = xhsBpData.live_photo[xhslpi] || {};
-              var xhsLpVid = xhsLpItem.video || '';
-              var xhsLpImg = xhsLpItem.image || '';
-              if (xhsLpVid && xhsLpVid.indexOf('http') === 0 && xhsVideoList.indexOf(xhsLpVid) < 0) xhsVideoList.push(xhsLpVid);
-              if (xhsLpImg && xhsLpImg.indexOf('http') === 0 && images.indexOf(xhsLpImg) < 0) images.push(xhsLpImg);
-            }
-            if (xhsVideoList.length && !videoUrl) videoUrl = xhsVideoList[0];
-          }
-        }
-      }
-    } catch(e) {}
-  }
 
   // De-watermark all Xiaohongshu images regardless of extraction path
   for (var di = 0; di < images.length; di++) {
@@ -2516,30 +1631,24 @@ function pickBestVideoUrl(candidates) {
   return best309 || best258 || '';
 }
 
-// ===== TikTok =====
-function extractTiktokItemStruct(html) {
-  try {
-    var marker = '__UNIVERSAL_DATA_FOR_REHYDRATION__';
-    var idx = html.indexOf(marker);
-    if (idx < 0) return null;
-    var scriptEnd = html.indexOf('</script>', idx);
-    var jsonStart = html.indexOf('>', idx);
-    if (scriptEnd < 0 || jsonStart < 0 || jsonStart > scriptEnd) return null;
-    var raw = html.substring(jsonStart + 1, scriptEnd).trim();
-    if (!raw) return null;
-    var uni = JSON.parse(raw);
-    var scope = (uni && uni.__DEFAULT_SCOPE__) || uni || {};
-    var detail = scope['webapp.reflow.video.detail'] || scope['webapp.reflow.photo.detail'] || {};
-    return (detail.itemInfo && detail.itemInfo.itemStruct) || null;
-  } catch (e) {
-    return null;
-  }
+
+
+// ===== TikTok 免登录免 Cookie 解析（官方页面/Embed + TikWM 多路取高清） =====
+const TT_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+
+function tiktokIdFromUrl(u) {
+  if (!u) return '';
+  var m = String(u).match(/\/(?:video|photo|v)\/(\d{6,})/);
+  if (m) return m[1];
+  m = String(u).match(/[?&](?:item_id|aweme_id)=(\d{6,})/);
+  return m ? m[1] : '';
 }
 
 function tiktokUrlFromField(field) {
   if (typeof field === 'string') return field;
   if (!field) return '';
   if (Array.isArray(field.urlList) && field.urlList.length) return field.urlList[0];
+  if (Array.isArray(field.UrlList) && field.UrlList.length) return field.UrlList[0];
   if (field.imageURL) {
     if (typeof field.imageURL === 'string') return field.imageURL;
     if (Array.isArray(field.imageURL.urlList) && field.imageURL.urlList.length) return field.imageURL.urlList[0];
@@ -2548,19 +1657,127 @@ function tiktokUrlFromField(field) {
 }
 
 function tiktokUnescapeUrl(s) {
-  if (!s) return s;
-  return s.split('\\u002F').join('/').split('\\/').join('/');
+  if (!s) return '';
+  return String(s).split('\\u002F').join('/').split('\\/').join('/').replace(/&amp;/g, '&');
+}
+
+function tiktokItemFromHtml(html) {
+  if (!html) return null;
+  try {
+    var marker = '__UNIVERSAL_DATA_FOR_REHYDRATION__';
+    var idx = html.indexOf(marker);
+    if (idx >= 0) {
+      var scriptEnd = html.indexOf('</script>', idx);
+      var jsonStart = html.indexOf('>', idx);
+      if (scriptEnd > jsonStart && jsonStart >= 0) {
+        var raw = html.substring(jsonStart + 1, scriptEnd).trim();
+        var uni = JSON.parse(raw);
+        var scope = (uni && uni.__DEFAULT_SCOPE__) || uni || {};
+        var detail = scope['webapp.reflow.video.detail'] || scope['webapp.reflow.photo.detail'] || {};
+        var it = detail.itemInfo && detail.itemInfo.itemStruct;
+        if (it) return it;
+      }
+    }
+  } catch (e) {}
+  try {
+    var si = html.indexOf('id="SIGI_STATE"');
+    if (si < 0) si = html.indexOf("id='SIGI_STATE'");
+    if (si >= 0) {
+      var a = html.indexOf('>', si) + 1;
+      var b = html.indexOf('</script>', a);
+      if (a > 0 && b > a) {
+        var sj = JSON.parse(html.substring(a, b).trim());
+        var im = sj.ItemModule || {};
+        var ks = Object.keys(im);
+        if (ks.length) return im[ks[0]];
+      }
+    }
+  } catch (e) {}
+  return null;
+}
+
+function tiktokCollectVideo(item, html) {
+  var out = [];
+  function add(url, height, bitrate, src, wm) {
+    url = tiktokUnescapeUrl(url);
+    if (!url || url.indexOf('http') !== 0) return;
+    for (var i = 0; i < out.length; i++) if (out[i].url === url) return;
+    out.push({ url: url, height: Number(height) || 0, bitrate: Number(bitrate) || 0, src: src || '', wm: !!wm });
+  }
+  if (item && item.video) {
+    var v = item.video;
+    var baseH = Number(v.height) || 0;
+    var bi = v.bitrateInfo || v.bitRateInfo || [];
+    if (Array.isArray(bi)) {
+      for (var i = 0; i < bi.length; i++) {
+        var b = bi[i] || {};
+        var h = Number(b.height || b.Height || 0);
+        var br = Number(b.Bitrate || b.bitrate || 0);
+        var qt = String(b.QualityType || b.qualityType || b.GearName || '');
+        var qm = qt.match(/(\d{3,4})/);
+        if (!h && qm) h = parseInt(qm[1], 10);
+        if (!h) h = baseH;
+        var pa = b.PlayAddr || b.playAddr || b.play_addr || null;
+        var urls = [];
+        if (pa) {
+          if (Array.isArray(pa.UrlList)) urls = pa.UrlList;
+          else if (Array.isArray(pa.urlList)) urls = pa.urlList;
+          else if (Array.isArray(pa.url_list)) urls = pa.url_list;
+          else if (typeof pa === 'string') urls = [pa];
+        }
+        if (Array.isArray(b.UrlList)) urls = b.UrlList;
+        for (var j = 0; j < urls.length; j++) add(urls[j], h, br, 'bitrate', false);
+      }
+    }
+    add(tiktokUrlFromField(v.playAddr) || tiktokUrlFromField(v.playAddrNoWatermark) || tiktokUrlFromField(v.playAddrH264), baseH, 0, 'play', false);
+    add(tiktokUrlFromField(v.downloadAddr), baseH, 0, 'download', true);
+  }
+  if (html) {
+    var re = /"(playAddr|downloadAddr|playAddrNoWatermark)"\s*:\s*"([^"]+)"/g;
+    var mm;
+    while ((mm = re.exec(html)) !== null) {
+      var u = mm[2];
+      try { u = JSON.parse('"' + u.replace(/"/g, '\\"') + '"'); } catch (e) {}
+      add(u, 0, 0, 'html-' + mm[1], mm[1] === 'downloadAddr');
+    }
+  }
+  return out;
+}
+
+function tiktokPickBest(list) {
+  if (!list || !list.length) return null;
+  var best = null;
+  for (var i = 0; i < list.length; i++) {
+    var c = list[i];
+    var score = (c.height || 0) * 1000000 + (c.bitrate || 0);
+    if (c.src === 'tikwm-hd') score += 900000000;
+    else if (c.src === 'tikwm-play') score += 700000000;
+    if (!best) { best = c; best._score = score; continue; }
+    if (score > best._score || (score === best._score && best.wm && !c.wm)) { best = c; best._score = score; }
+  }
+  return best;
 }
 
 async function parseTiktok(originalUrl) {
-  var realUrl = await resolveRedirect(originalUrl);
-  var html = await fetchHtml(realUrl, { Referer: 'https://www.tiktok.com/' });
+  var realUrl = originalUrl;
+  // 短链展开（vt/vm/tiktok.com/t/）
+  if (/vt\.tiktok\.com|vm\.tiktok\.com/i.test(realUrl) || /tiktok\.com\/t\//i.test(realUrl)) {
+    try {
+      var rr = await fetch(realUrl, { method: 'GET', redirect: 'follow', headers: { 'User-Agent': TT_WEB_UA, 'Accept': 'text/html,application/xhtml+xml' } });
+      if (rr && rr.url) realUrl = rr.url;
+    } catch (e) {}
+  }
+  if (!tiktokIdFromUrl(realUrl)) {
+    try { var rd = await resolveRedirect(realUrl); if (rd) realUrl = rd; } catch (e) {}
+  }
+  var vid = tiktokIdFromUrl(realUrl) || tiktokIdFromUrl(originalUrl);
 
-  var title = '', cover = '', videoUrl = '', authorName = '', authorId = '', authorAvatar = '';
+  var pageHtml = '';
+  try { pageHtml = await fetchHtml(realUrl, { 'User-Agent': TT_WEB_UA, 'Referer': 'https://www.tiktok.com/' }); } catch (e) {}
+  var item = tiktokItemFromHtml(pageHtml);
+
+  var title = '', cover = '', authorName = '', authorId = '', authorAvatar = '';
   var images = [];
-
-  // ① 从页面提取图集图片和作者信息
-  var item = extractTiktokItemStruct(html);
   if (item) {
     var a = item.author || {};
     authorName = a.nickname || '';
@@ -2570,91 +1787,322 @@ async function parseTiktok(originalUrl) {
     var ip = item.imagePost;
     if (ip && Array.isArray(ip.images) && ip.images.length) {
       for (var i = 0; i < ip.images.length; i++) {
-        var im = ip.images[i];
-        if (!im) continue;
-        var u = tiktokUrlFromField(im.imageURL);
-        if (u) images.push(u);
+        var u = tiktokUrlFromField(ip.images[i] && ip.images[i].imageURL);
+        if (u) images.push(tiktokUnescapeUrl(u));
       }
       if (!cover) cover = tiktokUrlFromField(ip.cover);
     }
+    if (item.video && item.video.cover) cover = cover || tiktokUnescapeUrl(item.video.cover);
+    if (item.video && item.video.originCover) cover = cover || tiktokUnescapeUrl(item.video.originCover);
   }
-
-  // ② 正则补齐
-  var allNick = html.match(/"nickname":"([^"]+)"/g);
-  var allUid = html.match(/"uniqueId":"([^"]+)"/g);
-  var allAvatar = html.match(/"avatarLarger":"([^"]+)"/g);
-  if (!authorName && allNick && allNick.length) authorName = allNick[allNick.length - 1].match(/"nickname":"([^"]+)"/)[1];
-  if (!authorId && allUid && allUid.length) authorId = allUid[allUid.length - 1].match(/"uniqueId":"([^"]+)"/)[1];
-  if (!authorAvatar && allAvatar && allAvatar.length) authorAvatar = tiktokUnescapeUrl(allAvatar[allAvatar.length - 1].match(/"avatarLarger":"([^"]+)"/)[1]);
-
-  // URL提取作者ID兜底
+  if (!cover && pageHtml) {
+    var ogi = pageHtml.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/);
+    if (ogi) cover = ogi[1];
+  }
   if (!authorId) {
-    var urlUid = realUrl.match(/@([^/?]+)/);
+    var urlUid = String(realUrl).match(/@([^/?]+)/);
     if (urlUid) authorId = decodeURIComponent(urlUid[1]);
   }
-
-  // 图集图片兜底
-  if (!images.length) {
+  // 图片帖兜底
+  if (!images.length && pageHtml) {
     var urlListRe = /"urlList":\["([^"]+)"/g;
-    var um;
-    var seenImg = {};
-    while ((um = urlListRe.exec(html)) !== null) {
+    var um, seen = {};
+    while ((um = urlListRe.exec(pageHtml)) !== null) {
       var u2 = tiktokUnescapeUrl(um[1]);
       if (u2.indexOf('photomode') >= 0) {
-        var keyMatch = u2.match(/photomode-sg\/([^~?]+)/);
-        var key = keyMatch ? keyMatch[1] : u2;
-        if (!seenImg[key]) { seenImg[key] = true; images.push(u2); }
+        var km = u2.match(/photomode-sg\/([^~?]+)/);
+        var k = km ? km[1] : u2;
+        if (!seen[k]) { seen[k] = true; images.push(u2); }
       }
     }
   }
-  if (!images.length) {
-    var directImgRe = /https:\/\/[^"\\]*tos-alisg-i-photomode[^"\\]*/g;
-    var dm;
-    var seenDirect = {};
-    while ((dm = directImgRe.exec(html)) !== null) {
-      var du = tiktokUnescapeUrl(dm[0]).replace(/&amp;/g, '&');
-      var dk = du.match(/photomode-sg\/([^~?]+)/);
-      var dkey = dk ? dk[1] : du;
-      if (!seenDirect[dkey]) { seenDirect[dkey] = true; images.push(du); }
-    }
-  }
-
-  // 图集直接返回
   if (images.length) {
     return ok('tiktok', {
       type: 'image', title: title || '', desc: title || '',
-      author: { name: authorName || '', id: authorId, avatar: authorAvatar || '' },
+      author: { name: authorName || '', id: authorId || '', avatar: authorAvatar || '' },
       cover: cover || images[0], url: '', images: images,
     });
   }
 
-  // ③ 视频走 MusicalDown 拿1080P
-  // ③ tikwm 补高清
-  try {
-    var tkRes = await fetch('https://www.tikwm.com/api/?url=' + encodeURIComponent(originalUrl || realUrl) + '&hd=1', {
-      headers: { 'User-Agent': 'Mozilla/5.0' },
-    });
-    if (tkRes.ok) {
-      var tkJson = await tkRes.json();
-      if (tkJson.code === 0 && tkJson.data) {
-        var td = tkJson.data;
-        if (td.hdplay) videoUrl = td.hdplay;
-        else if (td.play) videoUrl = td.play;
-        if (!authorName) authorName = (td.author && td.author.nickname) || '';
-        if (!authorId) authorId = (td.author && td.author.unique_id) || '';
-        if (!authorAvatar) authorAvatar = (td.author && td.author.avatar) || '';
-        if (!cover) cover = td.cover || '';
-        if (!title) title = td.title || '';
+  var candidates = tiktokCollectVideo(item, pageHtml);
+  var coverFromEmbed = '';
+
+  var extraTasks = [];
+  // 1) 官方 embed 页
+  if (vid) {
+    extraTasks.push((async function () {
+      try {
+        var er = await fetch('https://www.tiktok.com/embed/v2/' + vid, { headers: { 'User-Agent': TT_WEB_UA, 'Accept': 'text/html', 'Referer': 'https://www.tiktok.com/' } });
+        if (!er.ok) return;
+        var eh = await er.text();
+        var eitem = tiktokItemFromHtml(eh);
+        if (eitem) {
+          candidates = candidates.concat(tiktokCollectVideo(eitem, eh));
+          if (!title && eitem.desc) title = eitem.desc;
+          var ea = eitem.author || {};
+          if (!authorName && ea.nickname) authorName = ea.nickname;
+          if (!authorId && ea.uniqueId) authorId = ea.uniqueId;
+          if (!authorAvatar && (ea.avatarLarger || ea.avatarMedium)) authorAvatar = ea.avatarLarger || ea.avatarMedium;
+          if (eitem.video && (eitem.video.cover || eitem.video.originCover)) coverFromEmbed = eitem.video.cover || eitem.video.originCover;
+        } else if (eh) {
+          candidates = candidates.concat(tiktokCollectVideo(null, eh));
+        }
+      } catch (e) {}
+    })());
+  }
+  // 2) oEmbed 补作者/标题/封面
+  extraTasks.push((async function () {
+    try {
+      var target = (authorId && vid) ? ('https://www.tiktok.com/@' + authorId + '/video/' + vid) : realUrl;
+      var or = await fetch('https://www.tiktok.com/oembed?url=' + encodeURIComponent(target), { headers: { 'User-Agent': TT_WEB_UA, 'Accept': 'application/json' } });
+      if (!or.ok) return;
+      var oj = await or.json();
+      if (!title && oj.title) title = oj.title;
+      if (!authorName && oj.author_name) authorName = oj.author_name;
+      if (!authorId && oj.author_unique_id) authorId = oj.author_unique_id;
+      if (!authorId && oj.author_url) { var hm = String(oj.author_url).match(/@([A-Za-z0-9._-]+)/); if (hm) authorId = hm[1]; }
+      if (!cover && oj.thumbnail_url) cover = oj.thumbnail_url;
+    } catch (e) {}
+  })());
+  // 3) TikWM（免登录第三方，hdplay 优先）
+  extraTasks.push((async function () {
+    try {
+      var tr = await fetch('https://www.tikwm.com/api/?url=' + encodeURIComponent(originalUrl || realUrl) + '&hd=1', { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', 'Accept': 'application/json' } });
+      if (!tr.ok) return;
+      var tj = await tr.json();
+      if (!tj || tj.code !== 0 || !tj.data) return;
+      var td = tj.data;
+      if (!title && td.title) title = td.title;
+      if (!cover && td.cover) cover = td.cover;
+      if (td.author) {
+        if (!authorName && td.author.nickname) authorName = td.author.nickname;
+        if (!authorId && td.author.unique_id) authorId = td.author.unique_id;
+        if (!authorAvatar && td.author.avatar) authorAvatar = td.author.avatar;
       }
-    }
-  } catch(e) {}
+      if (Array.isArray(td.images) && td.images.length && !images.length) {
+        for (var ii = 0; ii < td.images.length; ii++) if (td.images[ii]) images.push(td.images[ii]);
+      }
+      if (td.hdplay) candidates.push({ url: td.hdplay, height: 1080, bitrate: 0, src: 'tikwm-hd', wm: false });
+      if (td.play) candidates.push({ url: td.play, height: 720, bitrate: 0, src: 'tikwm-play', wm: false });
+    } catch (e) {}
+  })());
+
+  await Promise.all(extraTasks);
+  if (!cover) cover = coverFromEmbed;
+  if (images.length) {
+    return ok('tiktok', {
+      type: 'image', title: title || '', desc: title || '',
+      author: { name: authorName || '', id: authorId || '', avatar: authorAvatar || '' },
+      cover: cover || images[0], url: '', images: images,
+    });
+  }
+  var best = tiktokPickBest(candidates);
+  if (!best) return fail('TikTok 解析失败（未获取到视频地址，链接可能无效或已被删除）');
   return ok('tiktok', {
     type: 'video', title: title || '', desc: title || '',
-    author: { name: authorName || '', id: authorId, avatar: authorAvatar || '' },
-    cover: cover, url: videoUrl, images: [],
+    author: { name: authorName || '', id: authorId || '', avatar: authorAvatar || '' },
+    cover: cover || '', url: best ? best.url : '', images: [],
   });
 }
 
+// ===== Instagram 免登录解析（media info API + embed 页兜底） =====
+const IG_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const IG_APP_ID = '936619743392459';
+function igUnescape(s) {
+  if (!s) return '';
+  return String(s).split('\\u002F').join('/').split('\\u0026').join('&').split('\\/').join('/').split('\\u003D').join('=').split('\\u003F').join('?').replace(/&amp;/g, '&');
+}
+function igShortcodeFromUrl(u) {
+  if (!u) return '';
+  var m = String(u).match(/\/(?:reel|reels|p|tv)\/([A-Za-z0-9_-]+)/i);
+  return m ? m[1] : '';
+}
+function igMediaId(sc) {
+  var abc = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+  try {
+    var n = BigInt(0);
+    for (var i = 0; i < sc.length; i++) {
+      var v = abc.indexOf(sc.charAt(i));
+      if (v < 0) return '';
+      n = n * BigInt(64) + BigInt(v);
+    }
+    return n.toString();
+  } catch (e) { return ''; }
+}
+async function parseInstagram(originalUrl) {
+  var target = originalUrl;
+  if (/instagram\.com\/share\/|instagr\.am/i.test(target)) {
+    try { var rd = await resolveRedirect(target); if (rd) target = rd; } catch (e) {}
+  }
+  var shortcode = igShortcodeFromUrl(target) || igShortcodeFromUrl(originalUrl);
+  if (!shortcode) return fail('无法从链接中提取 Instagram shortcode');
+  var mid = igMediaId(shortcode);
+  var title = '', cover = '', videoUrl = '', authorName = '', authorId = '', authorAvatar = '';
+  var images = [], videoList = [];
+  var item = null;
+  if (mid) {
+    var probes = [
+      { u: 'https://www.instagram.com/api/v1/media/' + mid + '/info/', ua: IG_WEB_UA },
+      { u: 'https://i.instagram.com/api/v1/media/' + mid + '/info/', ua: 'Instagram 275.0.0.27.98 Android (33/13; 420dpi; 1080x2400; Google/google; Pixel 7; cheetah; cheetah; en_US; 458649479)' }
+    ];
+    for (var pi = 0; pi < probes.length; pi++) {
+      try {
+        var r = await fetch(probes[pi].u, { headers: { 'User-Agent': probes[pi].ua, 'Accept': '*/*', 'Accept-Language': 'en-US,en;q=0.9', 'X-IG-App-ID': IG_APP_ID, 'Referer': 'https://www.instagram.com/', 'Origin': 'https://www.instagram.com' } });
+        if (!r.ok) continue;
+        var j = await r.json();
+        var it = j && j.items && j.items[0];
+        if (it) { item = it; break; }
+      } catch (e) {}
+    }
+  }
+  function pickIgMedia(it) {
+    if (!it) return;
+    var u = it.user || {};
+    if (!authorName) authorName = u.full_name || u.username || '';
+    if (!authorId) authorId = u.username || '';
+    if (!authorAvatar) authorAvatar = igUnescape(u.profile_pic_url || '');
+    if (!title && it.caption && it.caption.text) title = it.caption.text;
+    var bestU = '', bestH = -1;
+    var vv = it.video_versions || [];
+    for (var i = 0; i < vv.length; i++) {
+      var v = vv[i];
+      if (v && v.url && (Number(v.height) || 0) > bestH) { bestH = Number(v.height) || 0; bestU = igUnescape(v.url); }
+    }
+    if (bestU) { videoList.push(bestU); if (!videoUrl) videoUrl = bestU; }
+    var cands = (it.image_versions2 && it.image_versions2.candidates) || [];
+    if (cands.length && cands[0].url) {
+      var cu = igUnescape(cands[0].url);
+      if (!cover) cover = cu;
+      if (!bestU && images.indexOf(cu) < 0) images.push(cu);
+    }
+  }
+  if (item) {
+    if (Array.isArray(item.carousel_media) && item.carousel_media.length) {
+      for (var ci = 0; ci < item.carousel_media.length; ci++) pickIgMedia(item.carousel_media[ci]);
+      var uu = item.user || {};
+      if (!authorName) authorName = uu.full_name || uu.username || '';
+      if (!authorId) authorId = uu.username || '';
+      if (!authorAvatar) authorAvatar = igUnescape(uu.profile_pic_url || '');
+      if (!title && item.caption && item.caption.text) title = item.caption.text;
+    } else {
+      pickIgMedia(item);
+    }
+  }
+  if (!videoUrl && !images.length) {
+    try {
+      var er = await fetch('https://www.instagram.com/p/' + shortcode + '/embed/captioned/', { headers: { 'User-Agent': IG_WEB_UA, 'Accept': 'text/html,application/xhtml+xml', 'Accept-Language': 'en-US,en;q=0.9' } });
+      if (er.ok) {
+        var eh = await er.text();
+        var ev = eh.match(/"video_url"\s*:\s*"([^"]+)"/i) || eh.match(/\\"video_url\\"\s*:\s*\\"([^\\"]+)\\"/i) || eh.match(/(https:\/\/[^"\s\\]*\.cdninstagram\.com\/[^"\s\\]*\.mp4[^"\s\\]*)/i) || eh.match(/<video[^>]+src="([^"]+)"/i);
+        if (ev) videoUrl = igUnescape(ev[1]);
+        var ed = eh.match(/"display_url"\s*:\s*"([^"]+)"/i);
+        if (ed && !cover) cover = igUnescape(ed[1]);
+        var ean = eh.match(/"author_name"\s*:\s*"([^"]+)"/i); if (ean && !authorName) authorName = ean[1];
+        var eaid = eh.match(/"username"\s*:\s*"([^"]+)"/i); if (eaid && !authorId) authorId = eaid[1];
+        var eava = eh.match(/"profile_pic_url"\s*:\s*"([^"]+)"/i); if (eava && !authorAvatar) authorAvatar = igUnescape(eava[1]);
+      }
+    } catch (e) {}
+  }
+  if (!videoUrl && !images.length && !cover) return fail('Instagram 解析失败（可能需要登录或内容不可见）');
+  var ret = {
+    type: videoUrl ? 'video' : 'image', title: title || 'Instagram', desc: title || '',
+    author: { name: authorName || '', id: authorId || '', avatar: authorAvatar || '' },
+    cover: cover || '', url: videoUrl || '', images: images,
+  };
+  if (videoList.length > 1) ret.videoList = videoList;
+  return ok('instagram', ret);
+}
+
+// ===== Facebook 免登录解析（video/embed 页 + 移动页兜底） =====
+const FB_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const FB_BOT_UA = 'facebookexternalhit/1.1 (+http://www.facebook.com/externalhit_uatext.php)';
+function fbIdFromUrl(u) {
+  if (!u) return '';
+  var s = String(u);
+  var m = s.match(/(?:[?&]v=|\/videos?\/|\/reel\/)(\d{6,})/i);
+  if (m) return m[1];
+  m = s.match(/\/watch\/?\?v=(\d{6,})/i);
+  if (m) return m[1];
+  return '';
+}
+function fbClean(u) {
+  if (!u) return '';
+  return igUnescape(u).replace(/\\u0025/g, '%').replace(/\\u0026/g, '&');
+}
+function fbExtractVideo(html) {
+  if (!html) return '';
+  var keys = ['playable_url_quality_hd', 'browser_native_hd_url', 'playable_url', 'browser_native_sd_url'];
+  for (var i = 0; i < keys.length; i++) {
+    var re1 = new RegExp('"' + keys[i] + '"\\s*:\\s*"([^"]+)"');
+    var m = html.match(re1);
+    if (m && m[1]) return fbClean(m[1]);
+  }
+  var hs = html.match(/(?:^|[^A-Za-z0-9_])hd_src\s*:\s*"([^"]+)"/);
+  if (hs && hs[1]) return fbClean(hs[1]);
+  var ss = html.match(/(?:^|[^A-Za-z0-9_])sd_src\s*:\s*"([^"]+)"/);
+  if (ss && ss[1]) return fbClean(ss[1]);
+  var raw = html.match(/https:\\?\/\\?\/video[^"'\s\\]+\.mp4[^"'\s\\]*/);
+  if (raw) return fbClean(raw[0].split('\\/').join('/'));
+  return '';
+}
+async function parseFacebook(originalUrl) {
+  var cur = originalUrl;
+  var pageHtml = '';
+  try {
+    var r0 = await fetch(cur, { redirect: 'follow', headers: { 'User-Agent': FB_BOT_UA, 'Accept': 'text/html,application/xhtml+xml' } });
+    if (r0.url) cur = r0.url;
+    try { pageHtml = await r0.text(); } catch (e) {}
+  } catch (e) {
+    try { var rd = await resolveRedirect(cur); if (rd) cur = rd; } catch (e2) {}
+  }
+  var id = fbIdFromUrl(cur) || fbIdFromUrl(originalUrl);
+  if (!id && pageHtml) {
+    var im = pageHtml.match(/"video_id":"(\d{6,})"/) || pageHtml.match(/\/videos\/(\d{6,})/);
+    if (im) id = im[1];
+  }
+  if (!id) return fail('无法从 Facebook 链接中提取视频 ID');
+  var videoUrl = fbExtractVideo(pageHtml);
+  var title = '', cover = '', authorName = '', authorId = '', authorAvatar = '';
+  var htmls = [pageHtml];
+
+  if (!videoUrl || !title) {
+    var tryUrls = [
+      'https://www.facebook.com/video/embed?video_id=' + id,
+      'https://m.facebook.com/watch/?v=' + id
+    ];
+    for (var i = 0; i < tryUrls.length; i++) {
+      try {
+        var r = await fetch(tryUrls[i], { headers: { 'User-Agent': i === 0 ? FB_WEB_UA : 'Mozilla/5.0 (Linux; Android 10; SM-G975F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Mobile Safari/537.36', 'Accept': 'text/html,application/xhtml+xml', 'Accept-Language': 'en-US,en;q=0.9' } });
+        if (!r.ok) continue;
+        var h = await r.text();
+        htmls.push(h);
+        if (!videoUrl) videoUrl = fbExtractVideo(h);
+        if (videoUrl) break;
+      } catch (e) {}
+    }
+  }
+  var all = htmls.join('\n');
+  if (all) {
+    var ogt = all.match(/<meta[^>]+property=["']og:title["'][^>]+content=["']([^"']+)["']/i) || all.match(/<title[^>]*>([^<]+)<\/title>/i);
+    if (ogt) title = ogt[1].trim();
+    var ogi = all.match(/<meta[^>]+property=["']og:image["'][^>]+content=["']([^"']+)["']/i);
+    if (ogi) cover = fbClean(ogi[1]);
+    var own = all.match(/"owner"\s*:\s*\{[^{}]*"name"\s*:\s*"([^"]+)"/) || all.match(/"owner_name"\s*:\s*"([^"]+)"/);
+    if (own) authorName = own[1];
+    var oid = all.match(/"owner"\s*:\s*\{[^{}]*"id"\s*:\s*"(\d+)"/);
+    if (oid) authorId = oid[1];
+    if (!cover) {
+      var pim = all.match(/"preview_image"\s*:\s*\{\s*"uri"\s*:\s*"([^"]+)"/);
+      if (pim) cover = fbClean(pim[1]);
+    }
+  }
+  if (!videoUrl) return fail('Facebook 视频解析失败（可能需要登录或内容不可见）');
+  return ok('facebook', {
+    type: 'video', title: title || 'Facebook', desc: title || '',
+    author: { name: authorName || '', id: authorId || '', avatar: authorAvatar || '' },
+    cover: cover || '', url: videoUrl, images: [],
+  });
+}
 
 // ===== 西瓜视频 =====
 async function parseXigua(originalUrl) {
@@ -2702,7 +2150,7 @@ async function parseXigua(originalUrl) {
     for (var pi = 0; pi < patterns.length; pi++) { var vm = html.match(patterns[pi]); if (vm) { videoUrl = vm[1].replace(/\\u002F/g, '/'); break; } }
   }
 
-  if (!title && !cover && !videoUrl) { var fb = await _universalFallback(originalUrl, 'ixigua'); if (fb) return ok('ixigua', fb); return fail('西瓜解析失败'); }
+  if (!title && !cover && !videoUrl) return fail('西瓜解析失败');
 
   return ok('ixigua', {
     type: 'video', title: title || '', desc: title || '',
@@ -2810,7 +2258,7 @@ async function parseToutiao(originalUrl) {
       cover: cover, url: videoUrl, images: []
     });
   } catch (e) {
-    var fb = await _universalFallback(originalUrl, 'toutiao'); if (fb) return ok('toutiao', fb); return fail('今日头条解析失败');
+    return fail('今日头条解析失败');
   }
 }
 // ===== AcFun=====
@@ -2883,7 +2331,7 @@ async function parseAcfun(originalUrl) {
   var uidMatch = html.match(/\/upPage\/(\d+)/);
   if (uidMatch) authorId = uidMatch[1];
 
-  if (!title && !cover) { var fb = await _universalFallback(originalUrl, 'acfun'); if (fb) return ok('acfun', fb); return fail('未提取到A站视频信息'); }
+  if (!title && !cover) return fail('未提取到A站视频信息');
 
   return ok('acfun', {
     type: 'video', title: title || '', desc: title || '',
@@ -2892,52 +2340,16 @@ async function parseAcfun(originalUrl) {
   });
 }
 
-// ===== 微博（老BugPK接口） =====
+// ===== 微博 =====
 async function parseWeibo(originalUrl) {
-  try {
-    var res = await fetch('https://api.bugpk.com/api/short_videos?url=' + encodeURIComponent(originalUrl), {
-      headers: { 'User-Agent': UA, 'Accept': 'application/json' },
-    });
-    if (res.ok) {
-      var json = await res.json();
-      if (json.code === 200 && json.data && json.data.url) {
-        var d = json.data;
-        return ok('weibo', {
-          type: 'video', title: d.title || d.desc || '', desc: d.desc || d.title || '',
-          author: { name: (d.author && d.author.name) || '', id: (d.author && String(d.author.id)) || '', avatar: (d.author && d.author.avatar) || '' },
-          cover: d.cover || '', url: d.url || '', images: [],
-        });
-      }
-    }
-  } catch(e) {}
-  var fb = await _universalFallback(originalUrl, 'weibo'); if (fb) return ok('weibo', fb); return fail('微博解析失败');
+  return fail('微博解析暂不支持（本版本已移除全部第三方解析接口）');
 }
 
-// ===== 微信视频号（老BugPK接口） =====
+// ===== 微信视频号 =====
 async function parseWeixin(originalUrl) {
-  try {
-    var res = await fetch('https://api.bugpk.com/api/short_videos?url=' + encodeURIComponent(originalUrl), {
-      headers: { 'User-Agent': UA, 'Accept': 'application/json' },
-    });
-    if (res.ok) {
-      var json = await res.json();
-      if (json.code === 200 && json.data && json.data.url) {
-        var d = json.data;
-        var videoUrl = d.url || '';
-        return ok('weixin', {
-          type: 'video',
-          title: d.title || d.desc || '',
-          desc: d.desc || d.title || '',
-          author: { name: (d.author && d.author.name) || '', id: (d.author && String(d.author.id)) || '', avatar: (d.author && d.author.avatar) || '' },
-          cover: d.cover || '',
-          url: videoUrl,
-          images: d.images || [],
-        });
-      }
-    }
-  } catch(e) { console.error('微信BugPK失败:', e); }
-  var fb = await _universalFallback(originalUrl, 'weixin'); if (fb) return ok('weixin', fb); return fail('微信视频号解析失败');
+  return fail('微信视频号解析暂不支持（本版本已移除全部第三方解析接口）');
 }
+
 async function handleRequest(request) {
 const url = new URL(request.url);
   const headers = {
@@ -3086,6 +2498,8 @@ const platform = detectPlatform(targetUrl);
       case 'acfun': result = await parseAcfun(targetUrl); break;
       case 'weibo': result = await parseWeibo(targetUrl); break;
       case 'weixin': result = await parseWeixin(targetUrl); break;
+      case 'instagram': result = await parseInstagram(targetUrl); break;
+      case 'facebook': result = await parseFacebook(targetUrl); break;
       default: return new Response(JSON.stringify(fail('暂不支持该平台链接', 400)), { status: 400, headers });
     }
     return new Response(JSON.stringify(result), { status: 200, headers });
