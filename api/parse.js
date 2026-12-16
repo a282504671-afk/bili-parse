@@ -946,7 +946,26 @@ async function parseDouyinDirect(originalUrl) {
     if (result.live_photo.length) result.type = "live";
   } else if (d.video) {
     // video.bit_rate（带码率/文件体积）+ play_addr 里的 douyinvod 直链，选可下载的最高档
-    result.url = await dyPickBestVideoUrl(d.video);
+    var pageBestUrl = await dyPickBestVideoUrl(d.video);
+    // 详情接口的 bit_rate 列表对部分作品只给到 720P；
+    // 官方 /aweme/v1/play/?ratio=default 重定向会按最高码率分发（实测可拿到 1080P 原画）
+    var videoUri = (d.video.play_addr && d.video.play_addr.uri) || "";
+    if (!videoUri && Array.isArray(d.video.bit_rate)) {
+      for (var bri = 0; bri < d.video.bit_rate.length; bri++) {
+        var bra = d.video.bit_rate[bri] && d.video.bit_rate[bri].play_addr;
+        if (bra && bra.uri) { videoUri = bra.uri; break; }
+      }
+    }
+    var officialBestUrl = "";
+    if (videoUri) {
+      try {
+        var orig = await dyResolveOriginal(videoUri);
+        if (orig && /^https?:\/\//i.test(orig) && orig.indexOf("aweme.snssdk.com/aweme/v1/play") < 0) {
+          officialBestUrl = orig;
+        }
+      } catch(e) {}
+    }
+    result.url = officialBestUrl || pageBestUrl;
   }
   return ok('douyin', result);
 }
@@ -1725,8 +1744,119 @@ function pickBestVideoUrl(candidates) {
 
 
 
-// ===== TikTok 免登录免 Cookie 解析（官方页面/Embed + TikWM 多路取高清） =====
+// ===== TikTok 免登录免 Cookie 解析（官方页面/Embed + TikVid 原画 + TikWM 兜底） =====
 const TT_WEB_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
+const TT_TIKVID_UA = 'Mozilla/5.0 (Linux; Android 14; OnePlus 15R) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Mobile Safari/537.36';
+
+// TikVid 的搜索接口在 Cloudflare 后面对非浏览器请求较敏感：
+// 实测用 Node http2 + 精简请求头可稳定拿到解析结果（多带 Origin/Referer/X-Requested-With 反而会触发 403）
+function ttH2PostForm(host, path, body, timeoutMs) {
+  return new Promise(function(resolve, reject) {
+    var http2 = null;
+    try { if (typeof require === 'function') http2 = require('http2'); } catch(e) {}
+    if (!http2) { reject(new Error('http2 unavailable')); return; }
+    var client = http2.connect('https://' + host);
+    var done = false;
+    var timer = setTimeout(function() { finish(new Error('timeout')); }, timeoutMs || 7000);
+    function finish(err, out) {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      try { client.close(); } catch(e) {}
+      try { client.destroy(); } catch(e) {}
+      if (err) reject(err); else resolve(out);
+    }
+    client.on('error', function(e) { finish(e); });
+    try {
+      var req = client.request({
+        ':method': 'POST',
+        ':path': path,
+        'user-agent': TT_TIKVID_UA,
+        'accept': '*/*',
+        'content-type': 'application/x-www-form-urlencoded; charset=UTF-8',
+        'content-length': Buffer.byteLength(body)
+      });
+      var status = 0;
+      var chunks = [];
+      req.on('response', function(h) { status = h[':status'] || 0; });
+      req.on('data', function(c) { chunks.push(c); });
+      req.on('end', function() { finish(null, { status: status, body: Buffer.concat(chunks).toString('utf8') }); });
+      req.on('error', function(e) { finish(e); });
+      req.write(body);
+      req.end();
+    } catch(e) { finish(e); }
+  });
+}
+
+function ttDecodeTikvidToken(href) {
+  href = String(href || '').replace(/&amp;/g, '&');
+  if (!/^https?:\/\//i.test(href)) return '';
+  var candidate = href;
+  try {
+    var u = new URL(href);
+    var tok = u.searchParams.get('token');
+    if (tok && tok.split('.').length === 3) {
+      var b64 = tok.split('.')[1].replace(/-/g, '+').replace(/_/g, '/');
+      while (b64.length % 4) b64 += '=';
+      var payload = JSON.parse(Buffer.from(b64, 'base64').toString('utf8'));
+      if (payload && payload.url) candidate = String(payload.url);
+    }
+  } catch(e) {}
+  candidate = candidate.replace(/&amp;/g, '&').replace(/\\u002F/g, '/').replace(/\\\//g, '/');
+  if (/^https?:\/\//i.test(candidate) && (/\.mp4(\?|$)/i.test(candidate) || candidate.indexOf('/video/tos/') >= 0)) return candidate;
+  return '';
+}
+
+async function tikvidResolve(link) {
+  if (!link) return null;
+  var body = 'q=' + encodeURIComponent(link) + '&lang=en';
+  var decodeTvEntities = function (s) {
+    return String(s || '').replace(/&amp;/g, '&').replace(/&#x([0-9a-f]+);/gi, function (_, h) {
+      try { return String.fromCodePoint(parseInt(h, 16)); } catch (e) { return ''; }
+    }).replace(/&#(\d+);/g, function (_, d) {
+      try { return String.fromCodePoint(parseInt(d, 10)); } catch (e) { return ''; }
+    }).replace(/&quot;/g, '"').replace(/&#39;|&apos;/g, "'").replace(/&lt;/g, '<').replace(/&gt;/g, '>').trim();
+  };
+  for (var attempt = 0; attempt < 2; attempt++) {
+    try {
+      var r = await ttH2PostForm('tikvid.io', '/api/ajaxSearch', body, 4500);
+      if (r && r.status === 200 && r.body) {
+        var j = JSON.parse(r.body);
+        if (!j || j.status !== 'ok' || !j.data) return null;
+        var html = String(j.data);
+        var hdHref = '';
+        var re = /<a[^>]*href="([^"]+)"[^>]*>([\s\S]*?)<\/a>/g;
+        var mm;
+        while ((mm = re.exec(html)) !== null) {
+          var label = mm[2].replace(/<[^>]+>/g, ' ').replace(/&nbsp;/g, ' ').replace(/\s+/g, ' ').trim();
+          if (/Download\s+MP4\s+HD/i.test(label)) {
+            hdHref = mm[1];
+            break;
+          }
+        }
+        if (hdHref) {
+          var hdUrl = ttDecodeTikvidToken(hdHref);
+          if (hdUrl) {
+            var h3 = html.match(/<h3[^>]*>([\s\S]*?)<\/h3>/i);
+            var tvTitle = h3 ? decodeTvEntities(h3[1].replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ')) : '';
+            var img = html.match(/<div[^>]*class="[^"]*thumbnail[^"]*"[\s\S]*?<img[^>]+src="([^"]+)"/i) || html.match(/<img[^>]+src="([^"]+)"/i);
+            var tvCover = img ? decodeTvEntities(img[1]) : '';
+            return { url: hdUrl, title: tvTitle, cover: tvCover };
+          }
+        }
+        return null;
+      }
+      if (r && (r.status === 429 || r.status === 403)) {
+        await new Promise(function(res) { setTimeout(res, 500); });
+        continue;
+      }
+      return null;
+    } catch(e) {
+      await new Promise(function(res) { setTimeout(res, 250); });
+    }
+  }
+  return null;
+}
 
 function tiktokIdFromUrl(u) {
   if (!u) return '';
@@ -1765,9 +1895,12 @@ function tiktokItemFromHtml(html) {
         var raw = html.substring(jsonStart + 1, scriptEnd).trim();
         var uni = JSON.parse(raw);
         var scope = (uni && uni.__DEFAULT_SCOPE__) || uni || {};
-        var detail = scope['webapp.reflow.video.detail'] || scope['webapp.reflow.photo.detail'] || {};
-        var it = detail.itemInfo && detail.itemInfo.itemStruct;
-        if (it) return it;
+        var detailKeys = ['webapp.video-detail', 'webapp.reflow.video.detail', 'webapp.reflow.photo.detail'];
+        for (var dk = 0; dk < detailKeys.length; dk++) {
+          var det = scope[detailKeys[dk]];
+          var dit = det && det.itemInfo && det.itemInfo.itemStruct;
+          if (dit) return dit;
+        }
       }
     }
   } catch (e) {}
@@ -1803,13 +1936,14 @@ function tiktokCollectVideo(item, html) {
     if (Array.isArray(bi)) {
       for (var i = 0; i < bi.length; i++) {
         var b = bi[i] || {};
-        var h = Number(b.height || b.Height || 0);
+        var pa = b.PlayAddr || b.playAddr || b.play_addr || null;
+        var paH = pa ? Number(pa.Height || pa.height || 0) : 0;
+        var h = Number(b.height || b.Height || 0) || paH;
         var br = Number(b.Bitrate || b.bitrate || 0);
         var qt = String(b.QualityType || b.qualityType || b.GearName || '');
         var qm = qt.match(/(\d{3,4})/);
         if (!h && qm) h = parseInt(qm[1], 10);
         if (!h) h = baseH;
-        var pa = b.PlayAddr || b.playAddr || b.play_addr || null;
         var urls = [];
         if (pa) {
           if (Array.isArray(pa.UrlList)) urls = pa.UrlList;
@@ -1842,7 +1976,8 @@ function tiktokPickBest(list) {
   for (var i = 0; i < list.length; i++) {
     var c = list[i];
     var score = (c.height || 0) * 1000000 + (c.bitrate || 0);
-    if (c.src === 'tikwm-hd') score += 900000000;
+    if (c.src === 'tikvid-original') score += 1500000000;
+    else if (c.src === 'tikwm-hd') score += 900000000;
     else if (c.src === 'tikwm-play') score += 700000000;
     if (!best) { best = c; best._score = score; continue; }
     if (score > best._score || (score === best._score && best.wm && !c.wm)) { best = c; best._score = score; }
@@ -1855,14 +1990,25 @@ async function parseTiktok(originalUrl) {
   // 短链展开（vt/vm/tiktok.com/t/）
   if (/vt\.tiktok\.com|vm\.tiktok\.com/i.test(realUrl) || /tiktok\.com\/t\//i.test(realUrl)) {
     try {
-      var rr = await fetch(realUrl, { method: 'GET', redirect: 'follow', headers: { 'User-Agent': TT_WEB_UA, 'Accept': 'text/html,application/xhtml+xml' } });
-      if (rr && rr.url) realUrl = rr.url;
+      // 只取 301/302 的 Location，不下载整页 HTML，节省 2-3 秒
+      var rr = await fetch(realUrl, { method: 'GET', redirect: 'manual', headers: { 'User-Agent': TT_WEB_UA, 'Accept': 'text/html,application/xhtml+xml' } });
+      var loc = rr && rr.headers && rr.headers.get ? (rr.headers.get('location') || '') : '';
+      if (loc) {
+        try { realUrl = new URL(loc, realUrl).toString(); } catch (e1) { realUrl = loc; }
+      } else if (rr && rr.url && rr.url !== realUrl) {
+        realUrl = rr.url;
+      }
     } catch (e) {}
   }
   if (!tiktokIdFromUrl(realUrl)) {
     try { var rd = await resolveRedirect(realUrl); if (rd) realUrl = rd; } catch (e) {}
   }
   var vid = tiktokIdFromUrl(realUrl) || tiktokIdFromUrl(originalUrl);
+  var ttCacheKey = vid ? ('tt:' + vid) : ('tt:url:' + originalUrl);
+  var ttCached = _cacheGet(ttCacheKey);
+  if (ttCached) return ttCached;
+  // TikVid 原画与页面抓取并行，节省总耗时（TikVid 约 3-4 秒）
+  var tikvidPromise = vid ? tikvidResolve(originalUrl || realUrl).catch(function () { return null; }) : Promise.resolve(null);
 
   var pageHtml = '';
   try { pageHtml = await fetchHtml(realUrl, { 'User-Agent': TT_WEB_UA, 'Referer': 'https://www.tiktok.com/' }); } catch (e) {}
@@ -1918,13 +2064,44 @@ async function parseTiktok(originalUrl) {
 
   var candidates = tiktokCollectVideo(item, pageHtml);
   var coverFromEmbed = '';
+  var waitSignal = function (ms) {
+    try { if (typeof AbortSignal !== 'undefined' && AbortSignal.timeout) return AbortSignal.timeout(ms); } catch (e) {}
+    return undefined;
+  };
+  var metaMissing = !item || !title || !authorName || !authorId || !cover;
+  var needTikwmNow = !item || !title || !authorName || !cover;
+
+  var runTikwm = function () {
+    return fetch('https://www.tikwm.com/api/?url=' + encodeURIComponent(originalUrl || realUrl) + '&hd=1', {
+      headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', 'Accept': 'application/json' },
+      signal: waitSignal(3000),
+    }).then(function (tr) {
+      if (!tr.ok) return null;
+      return tr.json();
+    }).then(function (tj) {
+      if (!tj || tj.code !== 0 || !tj.data) return;
+      var td = tj.data;
+      if (!title && td.title) title = td.title;
+      if (!cover && td.cover) cover = td.cover;
+      if (td.author) {
+        if (!authorName && td.author.nickname) authorName = td.author.nickname;
+        if (!authorId && td.author.unique_id) authorId = td.author.unique_id;
+        if (!authorAvatar && td.author.avatar) authorAvatar = td.author.avatar;
+      }
+      if (Array.isArray(td.images) && td.images.length && !images.length) {
+        for (var ii = 0; ii < td.images.length; ii++) if (td.images[ii]) images.push(td.images[ii]);
+      }
+      if (td.hdplay) candidates.push({ url: td.hdplay, height: 720, bitrate: 0, src: 'tikwm-hd', wm: false });
+      if (td.play) candidates.push({ url: td.play, height: 540, bitrate: 0, src: 'tikwm-play', wm: false });
+    }).catch(function () {});
+  };
 
   var extraTasks = [];
-  // 1) 官方 embed 页
-  if (vid) {
+  // 1) 官方 embed 页（仅在页面 SSR 信息不全时补抓，避免拖慢 1080P 成功路径）
+  if (vid && metaMissing) {
     extraTasks.push((async function () {
       try {
-        var er = await fetch('https://www.tiktok.com/embed/v2/' + vid, { headers: { 'User-Agent': TT_WEB_UA, 'Accept': 'text/html', 'Referer': 'https://www.tiktok.com/' } });
+        var er = await fetch('https://www.tiktok.com/embed/v2/' + vid, { headers: { 'User-Agent': TT_WEB_UA, 'Accept': 'text/html', 'Referer': 'https://www.tiktok.com/' }, signal: waitSignal(2500) });
         if (!er.ok) return;
         var eh = await er.text();
         var eitem = tiktokItemFromHtml(eh);
@@ -1942,45 +2119,40 @@ async function parseTiktok(originalUrl) {
       } catch (e) {}
     })());
   }
-  // 2) oEmbed 补作者/标题/封面
-  extraTasks.push((async function () {
-    try {
-      var target = (authorId && vid) ? ('https://www.tiktok.com/@' + authorId + '/video/' + vid) : realUrl;
-      var or = await fetch('https://www.tiktok.com/oembed?url=' + encodeURIComponent(target), { headers: { 'User-Agent': TT_WEB_UA, 'Accept': 'application/json' } });
-      if (!or.ok) return;
-      var oj = await or.json();
-      if (!title && oj.title) title = oj.title;
-      if (!authorName && oj.author_name) authorName = oj.author_name;
-      if (!authorId && oj.author_unique_id) authorId = oj.author_unique_id;
-      if (!authorId && oj.author_url) { var hm = String(oj.author_url).match(/@([A-Za-z0-9._-]+)/); if (hm) authorId = hm[1]; }
-      if (!cover && oj.thumbnail_url) cover = oj.thumbnail_url;
-    } catch (e) {}
-  })());
-  // 3) TikWM（免登录第三方，hdplay 优先）
-  extraTasks.push((async function () {
-    try {
-      var tr = await fetch('https://www.tikwm.com/api/?url=' + encodeURIComponent(originalUrl || realUrl) + '&hd=1', { headers: { 'User-Agent': 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36', 'Accept': 'application/json' } });
-      if (!tr.ok) return;
-      var tj = await tr.json();
-      if (!tj || tj.code !== 0 || !tj.data) return;
-      var td = tj.data;
-      if (!title && td.title) title = td.title;
-      if (!cover && td.cover) cover = td.cover;
-      if (td.author) {
-        if (!authorName && td.author.nickname) authorName = td.author.nickname;
-        if (!authorId && td.author.unique_id) authorId = td.author.unique_id;
-        if (!authorAvatar && td.author.avatar) authorAvatar = td.author.avatar;
-      }
-      if (Array.isArray(td.images) && td.images.length && !images.length) {
-        for (var ii = 0; ii < td.images.length; ii++) if (td.images[ii]) images.push(td.images[ii]);
-      }
-      if (td.hdplay) candidates.push({ url: td.hdplay, height: 1080, bitrate: 0, src: 'tikwm-hd', wm: false });
-      if (td.play) candidates.push({ url: td.play, height: 720, bitrate: 0, src: 'tikwm-play', wm: false });
-    } catch (e) {}
-  })());
+  // 2) oEmbed 补作者/标题/封面（仅在缺字段时）
+  if (metaMissing) {
+    extraTasks.push((async function () {
+      try {
+        var target = (authorId && vid) ? ('https://www.tiktok.com/@' + authorId + '/video/' + vid) : realUrl;
+        var or = await fetch('https://www.tiktok.com/oembed?url=' + encodeURIComponent(target), { headers: { 'User-Agent': TT_WEB_UA, 'Accept': 'application/json' }, signal: waitSignal(2000) });
+        if (!or.ok) return;
+        var oj = await or.json();
+        if (!title && oj.title) title = oj.title;
+        if (!authorName && oj.author_name) authorName = oj.author_name;
+        if (!authorId && oj.author_unique_id) authorId = oj.author_unique_id;
+        if (!authorId && oj.author_url) { var hm = String(oj.author_url).match(/@([A-Za-z0-9._-]+)/); if (hm) authorId = hm[1]; }
+        if (!cover && oj.thumbnail_url) cover = oj.thumbnail_url;
+      } catch (e) {}
+    })());
+  }
+  // 3) TikWM 兜底（页面信息不全时并行；否则仅在 TikVid 失败后补跑）
+  if (needTikwmNow) extraTasks.push(runTikwm());
 
+  // TikVid 原画（免登录，可拿到 1080P 的 *_original.mp4；Node http2 精简头请求）
+  var tv = await tikvidPromise;
+  var tvUrl = tv && tv.url ? tv.url : '';
+  if (tv) {
+    if (!title && tv.title) title = tv.title;
+    if (!cover && tv.cover) cover = tv.cover;
+  }
+  if (tvUrl) {
+    var tvHeight = (item && item.video && Number(item.video.height)) || 1080;
+    candidates.push({ url: tvUrl, height: tvHeight, bitrate: 0, src: 'tikvid-original', wm: false });
+  }
   await Promise.all(extraTasks);
+  if (!tvUrl && !needTikwmNow) await runTikwm();
   if (!cover) cover = coverFromEmbed;
+  if (!authorName && authorId) authorName = authorId;
   if (images.length) {
     return ok('tiktok', {
       type: 'image', title: title || '', desc: title || '',
@@ -1990,11 +2162,13 @@ async function parseTiktok(originalUrl) {
   }
   var best = tiktokPickBest(candidates);
   if (!best) return fail('TikTok 解析失败（未获取到视频地址，链接可能无效或已被删除）');
-  return ok('tiktok', {
+  var ttResult = ok('tiktok', {
     type: 'video', title: title || '', desc: title || '',
     author: { name: authorName || '', id: authorId || '', avatar: authorAvatar || '' },
     cover: cover || '', url: best ? best.url : '', images: [],
   });
+  _cacheSet(ttCacheKey, ttResult);
+  return ttResult;
 }
 
 // ===== Instagram 免登录解析（media info API + embed 页兜底） =====
